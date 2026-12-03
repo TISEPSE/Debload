@@ -105,6 +105,40 @@ fn writable(prefix: &Path) -> bool {
     true
 }
 
+/// Retire ce qu'une mise à jour interrompue a laissé d'un paquet.
+///
+/// Pour remplacer un paquet, npm renomme d'abord son dossier en
+/// `.<nom>-<empreinte>`, à côté de lui. L'empreinte dérive du chemin : elle est
+/// la même d'une fois sur l'autre. Si npm est coupé avant d'avoir fini, ce
+/// dossier reste, et chaque tentative suivante échoue sur `ENOTEMPTY` en
+/// voulant y renommer le paquet. Seul ce motif précis est visé, et seuls des
+/// dossiers réels : un lien n'est jamais suivi.
+fn clear_stale_staging(prefix: &Path, name: &str) {
+    let (parent, bare) = match name.split_once('/') {
+        Some((scope, bare)) => (modules_dir(prefix).join(scope), bare),
+        None => (modules_dir(prefix), name),
+    };
+    let Ok(entries) = std::fs::read_dir(&parent) else {
+        return;
+    };
+
+    let marker = format!(".{bare}-");
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        let Some(suffix) = file_name.to_str().and_then(|n| n.strip_prefix(&marker)) else {
+            continue;
+        };
+        let looks_like_npm = (6..=16).contains(&suffix.len())
+            && suffix
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+        let is_dir = entry.file_type().is_ok_and(|t| t.is_dir());
+        if looks_like_npm && is_dir {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
 /// Le préfixe où installer, sans jamais demander root.
 ///
 /// Celui de npm s'il appartient à l'utilisateur ; sinon, sous Unix, `~/.local`,
@@ -245,6 +279,7 @@ pub fn install(
         None => resolve_prefix(runner, home)?,
     };
 
+    clear_stale_staging(&prefix, name);
     run_npm(runner, &install_args(&prefix, name), on_line)?;
 
     let installed = installed_under(runner, &prefix)
@@ -284,6 +319,7 @@ pub fn uninstall(
         .cloned()
         .ok_or_else(|| DebloadError::NotManaged(name.to_string()))?;
 
+    clear_stale_staging(Path::new(&record.prefix), name);
     run_npm(
         runner,
         &uninstall_args(Path::new(&record.prefix), name),
@@ -820,6 +856,48 @@ mod tests {
 
         let updated = install(&fake, &store_path, Path::new("/h"), "pnpm", &|_, _| {}).unwrap();
         assert_eq!(updated.installed, "10.0.0");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_interrupted_update_no_longer_blocks_the_next_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let store_path = dir.path().join("npm.json");
+        let prefix = dir.path().join("prefixe");
+        let scope = prefix.join("lib/node_modules/@anthropic-ai");
+        let stale = scope.join(".claude-code-WMturN7P");
+        std::fs::create_dir_all(stale.join("bin")).unwrap();
+        std::fs::create_dir_all(scope.join("claude-code")).unwrap();
+        // Ce qui ne ressemble pas au reste d'une mise à jour npm ne bouge pas.
+        std::fs::create_dir_all(scope.join(".claude-code-a-garder!")).unwrap();
+        std::fs::create_dir_all(scope.join(".autre-WMturN7P")).unwrap();
+        std::os::unix::fs::symlink(dir.path(), scope.join(".claude-code-LienLien")).unwrap();
+        seed(
+            &store_path,
+            &["@anthropic-ai/claude-code"],
+            &prefix.display().to_string(),
+        );
+
+        let fake = FakeRunner::new();
+        fake.on(&["install"], CommandOutput::ok(""));
+        fake.on(&["ls"], CommandOutput::ok("{}"));
+
+        install(
+            &fake,
+            &store_path,
+            Path::new("/h"),
+            "@anthropic-ai/claude-code",
+            &|_, _| {},
+        )
+        .unwrap();
+
+        assert!(!stale.exists());
+        assert!(scope.join("claude-code").is_dir());
+        assert!(scope.join(".claude-code-a-garder!").is_dir());
+        assert!(scope.join(".autre-WMturN7P").is_dir());
+        assert!(scope.join(".claude-code-LienLien").is_symlink());
+        // Ce vers quoi pointait le lien n'a pas été touché non plus.
+        assert!(store_path.exists());
     }
 
     #[test]

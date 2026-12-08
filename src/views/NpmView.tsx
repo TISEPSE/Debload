@@ -18,6 +18,7 @@ import { SkeletonRows } from "../components/SkeletonRows";
 import {
   formatError,
   npmBrowse,
+  npmElsewhere,
   npmInstall,
   npmLatest,
   npmSearch,
@@ -26,7 +27,7 @@ import {
 } from "../lib/api";
 import { formatNpmError } from "../lib/npmErrors";
 import { NPM_SUGGESTIONS } from "../lib/npmSuggestions";
-import type { LogLine, NpmHit, NpmStatus } from "../lib/types";
+import type { Elsewhere, LogLine, NpmHit, NpmStatus } from "../lib/types";
 
 /** Temps sans frappe avant d'interroger le registre. */
 const SEARCH_DELAY_MS = 300;
@@ -114,7 +115,8 @@ export function NpmView() {
       // sans attendre le registre, et une ligne sans réponse reste utile.
       for (const { name } of loaded.packages) {
         npmLatest(name).then(
-          (version) => setLatest((previous) => ({ ...previous, [name]: version })),
+          (version) =>
+            setLatest((previous) => ({ ...previous, [name]: version })),
           () => {},
         );
       }
@@ -186,7 +188,9 @@ export function NpmView() {
     setBrowsing(true);
     try {
       const page = await npmBrowse(from);
-      setBrowsed((previous) => appendNew(from === 0 ? [] : previous, page.hits));
+      setBrowsed((previous) =>
+        appendNew(from === 0 ? [] : previous, page.hits),
+      );
       setBrowseNext(from + page.hits.length);
       setBrowseTotal(page.total);
     } catch (error) {
@@ -233,7 +237,11 @@ export function NpmView() {
 
         setFailures((previous) => ({
           ...previous,
-          [name]: { message: formatNpmError(error), logs: [...logs.current], removed },
+          [name]: {
+            message: formatNpmError(error),
+            logs: [...logs.current],
+            removed,
+          },
         }));
       } finally {
         setBusy(null);
@@ -242,7 +250,8 @@ export function NpmView() {
     [reload],
   );
 
-  const installedPackage = (name: string) => status?.packages.find((pkg) => pkg.name === name);
+  const installedPackage = (name: string) =>
+    status?.packages.find((pkg) => pkg.name === name);
 
   /**
    * Le compte GitHub de chaque paquet dont on le sait : les suggestions le
@@ -260,6 +269,32 @@ export function NpmView() {
     return known;
   }, [browsed, hits]);
 
+  /**
+   * Ce qui porte déjà le nom d'un paquet affiché sans venir de npm, comme
+   * Claude Code installé par apt. Chaque nom n'est demandé qu'une fois.
+   */
+  const [elsewhere, setElsewhere] = useState<Record<string, Elsewhere>>({});
+  const probed = useRef(new Set<string>());
+
+  useEffect(() => {
+    const items: { name: string; command?: string }[] = [];
+    for (const group of NPM_SUGGESTIONS) {
+      for (const item of group.items)
+        items.push({ name: item.name, command: item.command });
+    }
+    for (const hit of [...browsed, ...hits]) items.push({ name: hit.name });
+
+    const fresh = items.filter((item) => !probed.current.has(item.name));
+    if (fresh.length === 0) return;
+    for (const item of fresh) probed.current.add(item.name);
+
+    // Sans réponse, la carte garde simplement son bouton « Installer ».
+    npmElsewhere(fresh).then(
+      (found) => setElsewhere((previous) => ({ ...previous, ...found })),
+      () => {},
+    );
+  }, [browsed, hits]);
+
   const idle = query.trim().length < 2;
 
   const card = (hit: NpmHit) => (
@@ -270,6 +305,7 @@ export function NpmView() {
         owner={hit.owner ?? owners.get(hit.name) ?? null}
         version={hit.version}
         installed={installedPackage(hit.name)?.installed ?? null}
+        elsewhere={elsewhere[hit.name] ?? null}
         busy={busy?.name === hit.name}
         disabled={busy !== null}
         failure={failures[hit.name] ?? null}
@@ -282,9 +318,17 @@ export function NpmView() {
   // et seules les listes attendent de pouvoir se montrer.
   return (
     <div className="view">
-      <form className="repo-add" role="search" onSubmit={(event) => event.preventDefault()}>
+      <form
+        className="repo-add"
+        role="search"
+        onSubmit={(event) => event.preventDefault()}
+      >
         <span className="input-icon">
-          <MagnifyingGlass size={18} className="input-icon__glyph" aria-hidden="true" />
+          <MagnifyingGlass
+            size={18}
+            className="input-icon__glyph"
+            aria-hidden="true"
+          />
           <input
             type="search"
             className="input repo-add__field"
@@ -299,7 +343,9 @@ export function NpmView() {
       {loadError && <p className="result result--error">{loadError}</p>}
 
       {status !== null && !status.available ? (
-        <p className="empty">npm introuvable. Installe Node.js pour utiliser cet onglet.</p>
+        <p className="empty">
+          npm introuvable. Installe Node.js pour utiliser cet onglet.
+        </p>
       ) : (
         <>
           {/* Seul le cas qui empêcherait les commandes de marcher mérite une ligne. */}
@@ -308,8 +354,8 @@ export function NpmView() {
               <Warning size={16} aria-hidden="true" />
               <span>
                 Les commandes s'installent dans{" "}
-                <code className="result__path">{status.binDir}</code>, qui n'est pas dans ton
-                PATH : elles y resteront introuvables.
+                <code className="result__path">{status.binDir}</code>, qui n'est
+                pas dans ton PATH : elles y resteront introuvables.
               </span>
             </p>
           )}
@@ -324,11 +370,14 @@ export function NpmView() {
             {/* Le paquet emporté par un échec n'a plus de ligne : le message
                 prend sa place, avec de quoi le reposer. */}
             {Object.entries(failures)
-              .filter(([name, failure]) => failure.removed && !installedPackage(name))
+              .filter(
+                ([name, failure]) => failure.removed && !installedPackage(name),
+              )
               .map(([name, failure]) => (
                 <div key={name} className="result result--error npm__lost">
                   <p className="npm__lost-message">
-                    La mise à jour de {name} a échoué, et npm l'a retiré : {failure.message}
+                    La mise à jour de {name} a échoué, et npm l'a retiré :{" "}
+                    {failure.message}
                   </p>
                   {failure.logs.length > 0 && (
                     <details className="details">
@@ -352,29 +401,32 @@ export function NpmView() {
               <SkeletonRows label="Lecture des paquets npm…" count={2} />
             ) : status.packages.length === 0 ? (
               <p className="empty">
-                Aucun paquet npm global pour l'instant. Installe-en un ci-dessous.
+                Aucun paquet npm global pour l'instant. Installe-en un
+                ci-dessous.
               </p>
             ) : (
-                <ul className="packages">
-                  {status.packages.map((pkg) => (
-                    <NpmLine
-                      key={pkg.name}
-                      name={pkg.name}
-                      owner={owners.get(pkg.name) ?? null}
-                      installed={pkg.installed}
-                      prefix={pkg.prefix}
-                      latest={latest[pkg.name] ?? null}
-                      busy={busy?.name === pkg.name ? busy.kind : null}
-                      disabled={busy !== null}
-                      failure={failures[pkg.name] ?? null}
-                      onInstall={() => void run(pkg.name, "installing")}
-                      // Seul ce que Debload a posé se retire d'ici.
-                      managed={pkg.managed}
-                      onUninstall={pkg.managed ? () => setPending(pkg.name) : undefined}
-                    />
-                  ))}
-                </ul>
-              )}
+              <ul className="packages">
+                {status.packages.map((pkg) => (
+                  <NpmLine
+                    key={pkg.name}
+                    name={pkg.name}
+                    owner={owners.get(pkg.name) ?? null}
+                    installed={pkg.installed}
+                    prefix={pkg.prefix}
+                    latest={latest[pkg.name] ?? null}
+                    busy={busy?.name === pkg.name ? busy.kind : null}
+                    disabled={busy !== null}
+                    failure={failures[pkg.name] ?? null}
+                    onInstall={() => void run(pkg.name, "installing")}
+                    // Seul ce que Debload a posé se retire d'ici.
+                    managed={pkg.managed}
+                    onUninstall={
+                      pkg.managed ? () => setPending(pkg.name) : undefined
+                    }
+                  />
+                ))}
+              </ul>
+            )}
           </section>
 
           {searchError && <p className="result result--error">{searchError}</p>}
@@ -388,7 +440,9 @@ export function NpmView() {
                 Suggestions
               </h2>
               {NPM_SUGGESTIONS.map((group) => {
-                const items = group.items.filter((item) => !installedPackage(item.name));
+                const items = group.items.filter(
+                  (item) => !installedPackage(item.name),
+                );
                 if (items.length === 0) return null;
                 const GroupIcon = group.icon;
                 return (
@@ -406,6 +460,7 @@ export function NpmView() {
                             description={item.description}
                             owner={item.owner}
                             installed={null}
+                            elsewhere={elsewhere[item.name] ?? null}
                             busy={busy?.name === item.name}
                             disabled={busy !== null}
                             failure={failures[item.name] ?? null}
@@ -429,7 +484,11 @@ export function NpmView() {
                 Tous les outils npm
               </h2>
               {browsed.length === 0 && browsing ? (
-                <SkeletonRows label="Lecture du registre npm…" count={8} layout="cards" />
+                <SkeletonRows
+                  label="Lecture du registre npm…"
+                  count={8}
+                  layout="cards"
+                />
               ) : (
                 <>
                   <ul className="tile-grid">{browsed.map(card)}</ul>
@@ -454,7 +513,11 @@ export function NpmView() {
                 Registre npm
               </h2>
               {searching ? (
-                <SkeletonRows label="Recherche dans le registre npm…" count={8} layout="cards" />
+                <SkeletonRows
+                  label="Recherche dans le registre npm…"
+                  count={8}
+                  layout="cards"
+                />
               ) : (
                 <>
                   <ul className="tile-grid">{hits.map(card)}</ul>

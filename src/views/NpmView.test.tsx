@@ -3,26 +3,37 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { LogLine, NpmStatus } from "../lib/types";
 
-const { npmStatus, npmSearch, npmBrowse, npmLatest, npmInstall, npmUninstall, listen } = vi.hoisted(
-  () => ({
-    npmStatus: vi.fn(),
-    npmSearch: vi.fn(),
-    npmBrowse: vi.fn(),
-    npmLatest: vi.fn(),
-    npmInstall: vi.fn(),
-    npmUninstall: vi.fn(),
-    listen: vi.fn(),
-  }),
-);
+const {
+  npmStatus,
+  npmSearch,
+  npmBrowse,
+  npmLatest,
+  npmElsewhere,
+  npmInstall,
+  npmUninstall,
+  listen,
+} = vi.hoisted(() => ({
+  npmStatus: vi.fn(),
+  npmSearch: vi.fn(),
+  npmBrowse: vi.fn(),
+  npmLatest: vi.fn(),
+  npmElsewhere: vi.fn(),
+  npmInstall: vi.fn(),
+  npmUninstall: vi.fn(),
+  listen: vi.fn(),
+}));
 
 vi.mock("../lib/api", async () => {
-  const actual = await vi.importActual<typeof import("../lib/api")>("../lib/api");
+  const actual =
+    await vi.importActual<typeof import("../lib/api")>("../lib/api");
   return {
     ...actual,
     npmStatus: () => npmStatus(),
     npmSearch: (query: string, from?: number) => npmSearch(query, from),
     npmBrowse: (from?: number) => npmBrowse(from),
     npmLatest: (name: string) => npmLatest(name),
+    npmElsewhere: (items: { name: string; command?: string }[]) =>
+      npmElsewhere(items),
     npmInstall: (name: string) => npmInstall(name),
     npmUninstall: (name: string) => npmUninstall(name),
   };
@@ -35,7 +46,14 @@ const ready: NpmStatus = {
   available: true,
   binDir: "/home/x/.local/bin",
   binOnPath: true,
-  packages: [{ name: "typescript", installed: "5.9.2", prefix: "~/.local", managed: true }],
+  packages: [
+    {
+      name: "typescript",
+      installed: "5.9.2",
+      prefix: "~/.local",
+      managed: true,
+    },
+  ],
 };
 
 /** Rejoue une ligne de sortie comme le backend l'émettrait pendant l'opération. */
@@ -98,10 +116,16 @@ describe("NpmView", () => {
     npmLatest.mockResolvedValue("7.0.2");
     npmSearch.mockResolvedValue({ hits: [], total: 0 });
     npmBrowse.mockResolvedValue({ hits: [], total: 0 });
+    npmElsewhere.mockResolvedValue({});
   });
 
   it("dit que npm manque plutôt que d'afficher une page vide", async () => {
-    npmStatus.mockResolvedValue({ available: false, binDir: null, binOnPath: false, packages: [] });
+    npmStatus.mockResolvedValue({
+      available: false,
+      binDir: null,
+      binOnPath: false,
+      packages: [],
+    });
     render(<NpmView />);
     expect(await screen.findByText(/npm introuvable/i)).toBeTruthy();
   });
@@ -110,7 +134,9 @@ describe("NpmView", () => {
     npmInstall.mockResolvedValue({ name: "typescript", installed: "7.0.2" });
 
     render(<NpmView />);
-    fireEvent.click(await screen.findByRole("button", { name: /mettre à jour/i }));
+    fireEvent.click(
+      await screen.findByRole("button", { name: /mettre à jour/i }),
+    );
 
     await waitFor(() => expect(npmInstall).toHaveBeenCalledWith("typescript"));
     // Ce qui est installé vient de changer : la liste est relue.
@@ -120,7 +146,12 @@ describe("NpmView", () => {
   it("cherche au registre, puis installe", async () => {
     npmSearch.mockResolvedValue({
       hits: [
-        { name: "pnpm", version: "10.0.0", description: "Fast, disk space efficient", owner: "pnpm" },
+        {
+          name: "pnpm",
+          version: "10.0.0",
+          description: "Fast, disk space efficient",
+          owner: "pnpm",
+        },
       ],
       total: 1,
     });
@@ -136,7 +167,9 @@ describe("NpmView", () => {
     expect(await screen.findByText("pnpm")).toBeTruthy();
     expect(npmSearch).toHaveBeenCalledWith("pnp", 0);
     // Les résultats aussi sont des cartes, avec le logo du projet.
-    expect(container.querySelector('.tile-grid img[src*="/pnpm?"]')).not.toBeNull();
+    expect(
+      container.querySelector('.tile-grid img[src*="/pnpm?"]'),
+    ).not.toBeNull();
 
     fireEvent.click(screen.getByRole("button", { name: "Installer pnpm" }));
     await waitFor(() => expect(npmInstall).toHaveBeenCalledWith("pnpm"));
@@ -145,8 +178,14 @@ describe("NpmView", () => {
   it("charge la suite des résultats en arrivant en bas", async () => {
     npmSearch.mockImplementation(async (_query: string, from: number) =>
       from === 0
-        ? { hits: [{ name: "pnpm", version: "10.0.0", description: null }], total: 2 }
-        : { hits: [{ name: "pnpx", version: "1.0.0", description: null }], total: 2 },
+        ? {
+            hits: [{ name: "pnpm", version: "10.0.0", description: null }],
+            total: 2,
+          }
+        : {
+            hits: [{ name: "pnpx", version: "1.0.0", description: null }],
+            total: 2,
+          },
     );
 
     render(<NpmView />);
@@ -189,7 +228,14 @@ describe("NpmView", () => {
     npmBrowse.mockImplementation((from: number) =>
       from === 0
         ? Promise.resolve({
-            hits: [{ name: "cowsay", version: "14.1.1", description: null, owner: null }],
+            hits: [
+              {
+                name: "cowsay",
+                version: "14.1.1",
+                description: null,
+                owner: null,
+              },
+            ],
             total: 2,
           })
         : new Promise(() => {}),
@@ -200,7 +246,9 @@ describe("NpmView", () => {
     await scrollToBottom();
 
     await waitFor(() =>
-      expect(screen.getByRole("status").textContent).toMatch(/lecture du registre/i),
+      expect(screen.getByRole("status").textContent).toMatch(
+        /lecture du registre/i,
+      ),
     );
     // Pendant le chargement, plus rien n'est guetté : pas de seconde demande.
     expect(sentinels).toHaveLength(0);
@@ -211,7 +259,14 @@ describe("NpmView", () => {
     npmBrowse.mockImplementation(async (from: number) => {
       if (from === 0) {
         return {
-          hits: [{ name: "cowsay", version: "14.1.1", description: null, owner: null }],
+          hits: [
+            {
+              name: "cowsay",
+              version: "14.1.1",
+              description: null,
+              owner: null,
+            },
+          ],
           total: 2,
         };
       }
@@ -230,8 +285,18 @@ describe("NpmView", () => {
 
   it("parcourt les outils du registre sans rien taper", async () => {
     const pages = [
-      { name: "cowsay", version: "14.1.1", description: null, owner: "piuccio" },
-      { name: "qrcode-terminal", version: "1.2.2", description: null, owner: null },
+      {
+        name: "cowsay",
+        version: "14.1.1",
+        description: null,
+        owner: "piuccio",
+      },
+      {
+        name: "qrcode-terminal",
+        version: "1.2.2",
+        description: null,
+        owner: null,
+      },
       { name: "gitmoji-cli", version: "9.7.0", description: null, owner: null },
     ];
     // Réponse immédiate : l'état « chargement » peut ne jamais s'afficher.
@@ -242,11 +307,15 @@ describe("NpmView", () => {
 
     const { container } = render(<NpmView />);
 
-    expect(await screen.findByRole("heading", { name: /tous les outils npm/i })).toBeTruthy();
+    expect(
+      await screen.findByRole("heading", { name: /tous les outils npm/i }),
+    ).toBeTruthy();
     expect(await screen.findByText("cowsay")).toBeTruthy();
     expect(npmBrowse).toHaveBeenCalledWith(0);
     // En grille de cartes, pas en lignes pleine largeur : il y en a des milliers.
-    expect(container.querySelector('.tile-grid img[src*="/piuccio?"]')).not.toBeNull();
+    expect(
+      container.querySelector('.tile-grid img[src*="/piuccio?"]'),
+    ).not.toBeNull();
 
     await scrollToBottom();
     expect(await screen.findByText("qrcode-terminal")).toBeTruthy();
@@ -262,13 +331,17 @@ describe("NpmView", () => {
     npmUninstall.mockResolvedValue(undefined);
 
     render(<NpmView />);
-    fireEvent.click(await screen.findByRole("button", { name: /désinstaller/i }));
+    fireEvent.click(
+      await screen.findByRole("button", { name: /désinstaller/i }),
+    );
 
     expect(npmUninstall).not.toHaveBeenCalled();
     expect(screen.getByText(/désinstaller typescript \?/i)).toBeTruthy();
 
     fireEvent.click(screen.getByRole("button", { name: /confirmer/i }));
-    await waitFor(() => expect(npmUninstall).toHaveBeenCalledWith("typescript"));
+    await waitFor(() =>
+      expect(npmUninstall).toHaveBeenCalledWith("typescript"),
+    );
   });
 
   it("garde la sortie de npm quand l'installation échoue", async () => {
@@ -278,7 +351,9 @@ describe("NpmView", () => {
     });
 
     render(<NpmView />);
-    fireEvent.click(await screen.findByRole("button", { name: /mettre à jour/i }));
+    fireEvent.click(
+      await screen.findByRole("button", { name: /mettre à jour/i }),
+    );
 
     expect(await screen.findByText(/voir la sortie de npm/i)).toBeTruthy();
     // La sortie complète reste dépliable ; le message, lui, va à l'essentiel.
@@ -287,7 +362,12 @@ describe("NpmView", () => {
   });
 
   it("dit clairement quand une mise à jour ratée a retiré le paquet, et propose de le réinstaller", async () => {
-    const cowsay = { name: "cowsay", installed: "1.5.0", prefix: "~/.local", managed: false };
+    const cowsay = {
+      name: "cowsay",
+      installed: "1.5.0",
+      prefix: "~/.local",
+      managed: false,
+    };
     // Avant : le paquet est là. Après l'échec : npm l'a retiré.
     npmStatus
       .mockResolvedValueOnce({ ...ready, packages: [cowsay] })
@@ -298,7 +378,9 @@ describe("NpmView", () => {
     });
 
     render(<NpmView />);
-    fireEvent.click(await screen.findByRole("button", { name: /mettre à jour/i }));
+    fireEvent.click(
+      await screen.findByRole("button", { name: /mettre à jour/i }),
+    );
 
     const message = await screen.findByText(/npm l'a retiré/i);
     expect(message.textContent).toMatch(/cowsay/);
@@ -327,17 +409,23 @@ describe("NpmView", () => {
   it("propose des paquets pratiques tant que la recherche est vide", async () => {
     render(<NpmView />);
 
-    expect(await screen.findByRole("heading", { name: /^suggestions$/i })).toBeTruthy();
+    expect(
+      await screen.findByRole("heading", { name: /^suggestions$/i }),
+    ).toBeTruthy();
     expect(screen.getByRole("button", { name: "Installer pnpm" })).toBeTruthy();
     // Déjà installé par Debload : inutile de le suggérer.
-    expect(screen.queryByRole("button", { name: "Installer typescript" })).toBeNull();
+    expect(
+      screen.queryByRole("button", { name: "Installer typescript" }),
+    ).toBeNull();
   });
 
   it("donne leur logo aux paquets installés quand on le connaît", async () => {
     const { container } = render(<NpmView />);
     await screen.findByText("typescript");
     // typescript figure dans les suggestions, qui savent qu'il vient de Microsoft.
-    expect(container.querySelector('.packages img[src*="/microsoft?"]')).not.toBeNull();
+    expect(
+      container.querySelector('.packages img[src*="/microsoft?"]'),
+    ).not.toBeNull();
   });
 
   it("montre aussi les paquets globaux installés hors Debload, sans proposer de les retirer", async () => {
@@ -345,7 +433,12 @@ describe("NpmView", () => {
       ...ready,
       packages: [
         ...ready.packages,
-        { name: "fast-cli", installed: "5.2.0", prefix: "~/.local", managed: false },
+        {
+          name: "fast-cli",
+          installed: "5.2.0",
+          prefix: "~/.local",
+          managed: false,
+        },
       ],
     });
     render(<NpmView />);
@@ -353,23 +446,74 @@ describe("NpmView", () => {
     expect(await screen.findByText("fast-cli")).toBeTruthy();
     expect(screen.getByText(/installé hors debload/i)).toBeTruthy();
     // Seul typescript, posé par Debload, se désinstalle d'ici.
-    expect(screen.getAllByRole("button", { name: /désinstaller/i })).toHaveLength(1);
+    expect(
+      screen.getAllByRole("button", { name: /désinstaller/i }),
+    ).toHaveLength(1);
   });
 
   it("garde la section des paquets installés, même vide", async () => {
     npmStatus.mockResolvedValue({ ...ready, packages: [] });
     render(<NpmView />);
 
-    expect(await screen.findByRole("heading", { name: /paquets installés/i })).toBeTruthy();
+    expect(
+      await screen.findByRole("heading", { name: /paquets installés/i }),
+    ).toBeTruthy();
     expect(screen.getByText(/aucun paquet npm global/i)).toBeTruthy();
   });
 
   it("installe une suggestion d'un clic", async () => {
-    npmInstall.mockResolvedValue({ name: "pnpm", installed: "10.0.0", prefix: "~/.local" });
+    npmInstall.mockResolvedValue({
+      name: "pnpm",
+      installed: "10.0.0",
+      prefix: "~/.local",
+    });
     render(<NpmView />);
 
-    fireEvent.click(await screen.findByRole("button", { name: "Installer pnpm" }));
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Installer pnpm" }),
+    );
     await waitFor(() => expect(npmInstall).toHaveBeenCalledWith("pnpm"));
+  });
+
+  it("dit qu'un paquet est déjà installé par apt au lieu de proposer de l'installer", async () => {
+    npmElsewhere.mockResolvedValue({
+      "@anthropic-ai/claude-code": {
+        source: "apt",
+        version: "2.1.332-1",
+        location: "/usr/bin/claude",
+      },
+    });
+    render(<NpmView />);
+
+    expect(
+      await screen.findByText("Déjà installé (paquet Debian, 2.1.332-1)"),
+    ).toBeTruthy();
+    expect(
+      screen.queryByRole("button", {
+        name: "Installer @anthropic-ai/claude-code",
+      }),
+    ).toBeNull();
+    // La commande voyage avec le nom : c'est elle qui trahit Claude Code.
+    expect(npmElsewhere).toHaveBeenCalledWith(
+      expect.arrayContaining([
+        { name: "@anthropic-ai/claude-code", command: "claude" },
+      ]),
+    );
+
+    // L'installation reste possible, en retrait.
+    npmInstall.mockResolvedValue({
+      name: "@anthropic-ai/claude-code",
+      installed: "2.1.332",
+      prefix: "~/.local",
+    });
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: "Installer quand même @anthropic-ai/claude-code avec npm",
+      }),
+    );
+    await waitFor(() =>
+      expect(npmInstall).toHaveBeenCalledWith("@anthropic-ai/claude-code"),
+    );
   });
 
   it("range les suggestions pendant une recherche", async () => {
@@ -380,7 +524,9 @@ describe("NpmView", () => {
       target: { value: "pnp" },
     });
 
-    expect(screen.queryByRole("heading", { name: /^suggestions$/i })).toBeNull();
+    expect(
+      screen.queryByRole("heading", { name: /^suggestions$/i }),
+    ).toBeNull();
   });
 
   it("garde la recherche sous la main pendant la lecture des paquets", () => {
@@ -400,7 +546,9 @@ describe("NpmView", () => {
     });
 
     await waitFor(() => expect(npmSearch).toHaveBeenCalledWith("pnp", 0));
-    await waitFor(() => expect(container.querySelector(".skeleton__row")).not.toBeNull());
+    await waitFor(() =>
+      expect(container.querySelector(".skeleton__row")).not.toBeNull(),
+    );
     expect(screen.getByRole("status").textContent).toMatch(/recherche/i);
   });
 });

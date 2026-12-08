@@ -3,19 +3,23 @@ import { openUrl } from "@tauri-apps/plugin-opener";
 import type {
   DebInfo,
   DebloadError,
+  Elsewhere,
   Environment,
   NpmPackage,
   NpmSearchPage,
   NpmStatus,
   OperationResult,
+  RepoHit,
   RepoRelease,
   RepoRow,
   Settings,
 } from "./types";
 
-export const inspectDeb = (path: string) => invoke<DebInfo>("inspect_deb", { path });
+export const inspectDeb = (path: string) =>
+  invoke<DebInfo>("inspect_deb", { path });
 
-export const installDeb = (path: string) => invoke<OperationResult>("install_deb", { path });
+export const installDeb = (path: string) =>
+  invoke<OperationResult>("install_deb", { path });
 
 /**
  * Hors Debian : confie le fichier téléchargé à l'installeur du système.
@@ -44,7 +48,12 @@ export const refreshRepo = (slug: string, force = false) =>
  */
 export const addRepo = (input: string) => invoke<string>("add_repo", { input });
 
-export const removeRepo = (slug: string) => invoke<void>("remove_repo", { slug });
+/** Cherche sur GitHub les dépôts que le catalogue ne connaît pas. */
+export const searchGithub = (query: string) =>
+  invoke<RepoHit[]>("search_github", { query });
+
+export const removeRepo = (slug: string) =>
+  invoke<void>("remove_repo", { slug });
 
 /** La page GitHub d'un dépôt. Chaque morceau est échappé : il vient du catalogue. */
 export const repoPageUrl = (owner: string, repo: string) =>
@@ -75,15 +84,23 @@ export const npmSearch = (query: string, from = 0) =>
   invoke<NpmSearchPage>("npm_search", { query, from });
 
 /** Les outils du registre, les plus utilisés d'abord, à partir du rang `from`. */
-export const npmBrowse = (from = 0) => invoke<NpmSearchPage>("npm_browse", { from });
+export const npmBrowse = (from = 0) =>
+  invoke<NpmSearchPage>("npm_browse", { from });
 
 /** Dernière version publiée d'un paquet. */
-export const npmLatest = (name: string) => invoke<string>("npm_latest", { name });
+export const npmLatest = (name: string) =>
+  invoke<string>("npm_latest", { name });
+
+/** Ce qui porte déjà le nom de ces paquets sur la machine, hors de npm. */
+export const npmElsewhere = (items: { name: string; command?: string }[]) =>
+  invoke<Record<string, Elsewhere>>("npm_elsewhere", { items });
 
 /** Installe un paquet, ou le met à jour : c'est le même geste. */
-export const npmInstall = (name: string) => invoke<NpmPackage>("npm_install", { name });
+export const npmInstall = (name: string) =>
+  invoke<NpmPackage>("npm_install", { name });
 
-export const npmUninstall = (name: string) => invoke<void>("npm_uninstall", { name });
+export const npmUninstall = (name: string) =>
+  invoke<void>("npm_uninstall", { name });
 
 export const getEnvironment = () => invoke<Environment>("get_environment");
 
@@ -134,8 +151,14 @@ export function formatError(error: unknown): string {
       return "Limite d'appels à GitHub atteinte. Réessaie dans quelques minutes.";
     case "github_failed":
       return `GitHub : ${err.detail}`;
+    case "checksum_mismatch":
+      return `Le fichier reçu ne correspond pas à l'empreinte publiée (${err.detail ?? "fichier"}). Il a été supprimé.`;
+    case "feed_failed":
+      return err.detail
+        ? `Source officielle injoignable : ${err.detail}`
+        : "Source officielle injoignable.";
     case "untrusted_url":
-      return "Téléchargement refusé : l'adresse sort de GitHub.";
+      return "Téléchargement refusé : l'adresse sort des sources autorisées.";
     case "not_managed":
       return "Debload n'a pas installé ce paquet, il ne peut pas le désinstaller.";
     case "protected_package":
@@ -172,7 +195,8 @@ function formatTruncated(detail: DebloadError["detail"]): string {
   if (!detail || typeof detail === "string") {
     return "fichier incomplet";
   }
-  const mo = (bytes: number) => `${Math.max(1, Math.round(bytes / (1024 * 1024)))} Mo`;
+  const mo = (bytes: number) =>
+    `${Math.max(1, Math.round(bytes / (1024 * 1024)))} Mo`;
   return `${mo(detail.received)} reçus sur ${mo(detail.expected)}`;
 }
 

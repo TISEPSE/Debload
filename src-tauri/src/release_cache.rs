@@ -138,6 +138,7 @@ mod tests {
                 name: "app_amd64.deb".into(),
                 url: "https://github.com/o/r/app_amd64.deb".into(),
                 size: 10,
+                sha512: None,
             }],
         }
     }

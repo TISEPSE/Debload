@@ -8,7 +8,7 @@ use tauri::{AppHandle, Emitter, State};
 
 use crate::commands::{AppState, LogLine};
 use crate::error::DebloadError;
-use crate::npm::{self, NpmPackage, NpmSearchPage, NpmStatus};
+use crate::npm::{self, NpmPackage, NpmProbeItem, NpmSearchPage, NpmStatus};
 
 /// Fait tourner un travail bloquant hors du fil de l'interface.
 async fn blocking<T: Send + 'static>(
@@ -62,6 +62,33 @@ pub async fn npm_search(query: String, from: usize) -> Result<NpmSearchPage, Deb
 #[tauri::command]
 pub async fn npm_browse(from: usize) -> Result<NpmSearchPage, DebloadError> {
     blocking(move || npm::browse(from)).await
+}
+
+/// Ce qui porte déjà le nom de ces paquets sur la machine, hors de npm.
+#[tauri::command]
+pub async fn npm_elsewhere(
+    items: Vec<NpmProbeItem>,
+    state: State<'_, AppState>,
+) -> Result<std::collections::HashMap<String, crate::elsewhere::Elsewhere>, DebloadError> {
+    let runner = state.runner.clone();
+    let home = state.home_dir.clone();
+    let applications = state.applications_dir.clone();
+    let platform = crate::settings::load(&state.settings_path).platform_or_detected();
+
+    blocking(move || {
+        let path_var = std::env::var_os("PATH");
+        let mut probe = crate::elsewhere::Probe {
+            runner: runner.as_ref(),
+            platform,
+            home: &home,
+            path_var: path_var.as_deref(),
+            applications_dir: &applications,
+            skip: Vec::new(),
+            debian: None,
+        };
+        Ok(npm::elsewhere(&mut probe, &items))
+    })
+    .await
 }
 
 #[tauri::command]

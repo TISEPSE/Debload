@@ -1412,6 +1412,19 @@
   flex: 1;
 }
 
+/* Déjà présent hors Debload : ce qu'on a trouvé, puis l'installation en retrait. */
+.tile__elsewhere {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+  min-width: 0;
+}
+
+.tile__elsewhere .result__path {
+  margin-top: 0;
+}
+
 .tile .details {
   margin: 0;
 }
@@ -1475,4 +1488,21 @@
 
 .npm__heading svg {
   color: var(--color-accent);
+}
+
+/* --- Recherche sur GitHub ------------------------------------------------ */
+
+/* Ce que GitHub propose quand le catalogue ne connaît rien sous ce nom. */
+.gh-results {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.gh-results .empty {
+  margin: 0;
+}
+
+.gh-results__actions {
+  gap: 8px;
 }

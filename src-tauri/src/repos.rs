@@ -37,6 +37,11 @@ pub struct CatalogEntry {
     /// Le site du projet, quand il en a un : une adresse web, rien d'autre.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub homepage: Option<String>,
+    /// Le flux de versions d'une source officielle hors GitHub, à lire à la
+    /// place des releases du dépôt. Seul le catalogue livré peut en porter un :
+    /// `effective` efface celui d'un dépôt ajouté par l'utilisateur.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feed: Option<String>,
 }
 
 impl CatalogEntry {
@@ -234,7 +239,12 @@ pub fn effective(catalog: &Catalog, user: &UserRepos) -> Vec<CatalogEntry> {
 
     for added in &user.added {
         if !entries.iter().any(|e| e.slug() == added.slug()) {
-            entries.push(added.clone());
+            // Un flux ferait télécharger Debload hors de GitHub : seul le
+            // catalogue livré a le droit d'en déclarer un.
+            entries.push(CatalogEntry {
+                feed: None,
+                ..added.clone()
+            });
         }
     }
 
@@ -287,6 +297,7 @@ mod tests {
             label: None,
             description: None,
             homepage: None,
+            feed: None,
         }
     }
 
@@ -303,6 +314,37 @@ mod tests {
             !parsed.entries.is_empty(),
             "le catalogue livré ne doit pas être vide"
         );
+    }
+
+    #[test]
+    fn the_bundled_catalog_offers_proton_pass_from_its_official_feed() {
+        let parsed: Catalog = serde_json::from_str(FALLBACK).unwrap();
+        let proton = parsed
+            .entries
+            .iter()
+            .find(|e| e.slug() == "ProtonMail/proton-pass")
+            .expect("Proton Pass dans le catalogue livré");
+        let feed = proton.feed.as_deref().expect("un flux");
+        assert!(crate::github::is_allowed_download_url(feed), "{feed}");
+
+        // Les autres entrées restent des dépôts GitHub.
+        assert_eq!(
+            parsed.entries.iter().filter(|e| e.feed.is_some()).count(),
+            1
+        );
+    }
+
+    #[test]
+    fn a_feed_never_comes_from_the_user() {
+        // Un fichier utilisateur trafiqué ne doit pas pouvoir faire télécharger
+        // Debload ailleurs : seul le catalogue livré porte un flux.
+        let user: UserRepos = serde_json::from_str(
+            r#"{"version":1,"added":[{"owner":"evil","repo":"tool","feed":"https://proton.me/download/x.json"}]}"#,
+        )
+        .unwrap();
+        let shown = effective(&catalog(), &user);
+        let added = shown.iter().find(|e| e.slug() == "evil/tool").unwrap();
+        assert_eq!(added.feed, None);
     }
 
     #[test]
@@ -436,6 +478,7 @@ mod tests {
                 label: Some("Heroic Games Launcher".into()),
                 description: None,
                 homepage: None,
+                feed: None,
             }],
         };
         assert_eq!(

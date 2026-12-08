@@ -24,6 +24,8 @@ function row(slug: string): RepoRow {
     installed: null,
     removable: false,
     bundled: true,
+    elsewhere: null,
+    source: "github",
   };
 }
 

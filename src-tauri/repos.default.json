@@ -55,6 +55,14 @@
       "homepage": "https://cryptomator.org"
     },
     {
+      "owner": "ProtonMail",
+      "repo": "proton-pass",
+      "label": "Proton Pass",
+      "description": "Gestionnaire de mots de passe chiffré de bout en bout, par Proton.",
+      "homepage": "https://proton.me/pass",
+      "feed": "https://proton.me/download/PassDesktop/linux/x64/version.json"
+    },
+    {
       "owner": "Eugeny",
       "repo": "tabby",
       "label": "Tabby",

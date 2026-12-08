@@ -105,6 +105,55 @@ fn writable(prefix: &Path) -> bool {
     true
 }
 
+/// Un paquet dont on veut savoir s'il est déjà là sous une autre forme.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NpmProbeItem {
+    pub name: String,
+    /// La commande qu'il pose, quand l'interface la connaît.
+    #[serde(default)]
+    pub command: Option<String>,
+}
+
+/// Les noms sous lesquels chercher un paquet hors de npm : sa commande
+/// d'abord, puis son nom sans portée, qui est souvent aussi celui du paquet
+/// Debian (`@anthropic-ai/claude-code` et `claude-code`).
+fn probe_names(item: &NpmProbeItem) -> Vec<String> {
+    let bare = item
+        .name
+        .rsplit_once('/')
+        .map_or(item.name.as_str(), |(_, b)| b);
+    let mut labels: Vec<&str> = item.command.as_deref().into_iter().collect();
+    labels.push(bare);
+    crate::elsewhere::candidates(&labels)
+}
+
+/// Ce qui, sur la machine, porte déjà le nom de ces paquets sans venir de npm.
+///
+/// Un nom invalide est ignoré plutôt que refusé : la réponse ne sert qu'à
+/// informer, et une carte sans réponse garde simplement son bouton.
+pub fn elsewhere(
+    probe: &mut crate::elsewhere::Probe,
+    items: &[NpmProbeItem],
+) -> HashMap<String, crate::elsewhere::Elsewhere> {
+    let items: Vec<&NpmProbeItem> = items
+        .iter()
+        .filter(|item| validate_npm_name(&item.name).is_ok())
+        .collect();
+
+    let all: Vec<String> = items.iter().flat_map(|item| probe_names(item)).collect();
+    probe.preload(&all);
+
+    items
+        .into_iter()
+        .filter_map(|item| {
+            probe
+                .find(&probe_names(item))
+                .map(|found| (item.name.clone(), found))
+        })
+        .collect()
+}
+
 /// Retire ce qu'une mise à jour interrompue a laissé d'un paquet.
 ///
 /// Pour remplacer un paquet, npm renomme d'abord son dossier en
@@ -898,6 +947,52 @@ mod tests {
         assert!(scope.join(".claude-code-LienLien").is_symlink());
         // Ce vers quoi pointait le lien n'a pas été touché non plus.
         assert!(store_path.exists());
+    }
+
+    #[test]
+    fn a_package_installed_by_apt_is_recognised_by_its_bare_name() {
+        let home = tempfile::tempdir().unwrap();
+        let fake = FakeRunner::new();
+        fake.on(
+            &["dpkg-query", "-W"],
+            CommandOutput::ok("claude-code|installed|2.1.332-1\n"),
+        );
+        let mut probe = crate::elsewhere::Probe {
+            runner: &fake,
+            platform: crate::settings::Platform::Debian,
+            home: home.path(),
+            path_var: None,
+            applications_dir: home.path(),
+            skip: Vec::new(),
+            debian: None,
+        };
+
+        let found = elsewhere(
+            &mut probe,
+            &[
+                NpmProbeItem {
+                    name: "@anthropic-ai/claude-code".to_string(),
+                    command: Some("claude".to_string()),
+                },
+                NpmProbeItem {
+                    name: "typescript".to_string(),
+                    command: Some("tsc".to_string()),
+                },
+                NpmProbeItem {
+                    name: "--prefix=/".to_string(),
+                    command: None,
+                },
+            ],
+        );
+
+        assert_eq!(found.len(), 1);
+        let claude = &found["@anthropic-ai/claude-code"];
+        assert_eq!(claude.source.as_deref(), Some("apt"));
+        assert_eq!(claude.version.as_deref(), Some("2.1.332-1"));
+        // Un seul appel à dpkg pour toute la page, et le nom invalide n'y est pas.
+        let calls = fake.calls();
+        assert_eq!(calls.len(), 1);
+        assert!(!calls[0].iter().any(|arg| arg.contains("prefix")));
     }
 
     #[test]

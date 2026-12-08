@@ -1,6 +1,8 @@
 pub mod commands;
 pub mod deb;
+pub mod elsewhere;
 pub mod error;
+pub mod feed;
 pub mod github;
 pub mod history;
 pub mod installer;
@@ -69,6 +71,7 @@ pub fn run() {
             commands::list_repos,
             commands::refresh_repo,
             commands::add_repo,
+            commands::search_github,
             commands::remove_repo,
             commands::prepare_from_repo,
             commands::download_from_repo,
@@ -80,6 +83,7 @@ pub fn run() {
             npm_commands::npm_search,
             npm_commands::npm_browse,
             npm_commands::npm_latest,
+            npm_commands::npm_elsewhere,
             npm_commands::npm_install,
             npm_commands::npm_uninstall
         ])

@@ -15,11 +15,16 @@ use crate::runner::CommandRunner;
 use crate::settings::Platform;
 
 /// Hôtes depuis lesquels un fichier peut être téléchargé.
-const ALLOWED_HOSTS: [&str; 3] = [
+const GITHUB_HOSTS: [&str; 3] = [
     "github.com",
     "objects.githubusercontent.com",
     "release-assets.githubusercontent.com",
 ];
+
+/// Les autres sources officielles, chacune bornée à un préfixe de chemin :
+/// `proton.me` n'est autorisé que sous `/download/`, où Proton sert ses
+/// paquets et ses flux de versions.
+const OFFICIAL_SOURCES: [(&str, &str); 1] = [("proton.me", "/download/")];
 
 /// Un dépôt, réduit à ce qui l'identifie.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Hash)]
@@ -41,6 +46,10 @@ pub struct Asset {
     /// URL de téléchargement, validée avant usage.
     pub url: String,
     pub size: u64,
+    /// L'empreinte SHA-512 publiée par la source, en hexadécimal. GitHub n'en
+    /// donne pas dans son API ; un flux officiel comme celui de Proton, si.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha512: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -105,16 +114,45 @@ pub fn tag_to_version(tag: &str) -> String {
         .to_string()
 }
 
-/// Refuse toute URL qui sortirait de GitHub.
-pub fn is_allowed_download_url(url: &str) -> bool {
-    let Some(rest) = url.strip_prefix("https://") else {
-        return false;
-    };
-    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
-    let host = host.split('@').next_back().unwrap_or("");
+/// L'hôte et le chemin d'une URL `https://`, ou rien.
+///
+/// Ce qui précède un `@` est un identifiant, pas l'hôte : `github.com@evil.com`
+/// mène chez `evil.com`. La requête et le fragment ne font pas partie du chemin.
+fn host_and_path(url: &str) -> Option<(&str, &str)> {
+    let rest = url.strip_prefix("https://")?;
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..end];
+    let host = authority.split('@').next_back().unwrap_or("");
     let host = host.split(':').next().unwrap_or("");
 
-    ALLOWED_HOSTS.contains(&host)
+    let after = &rest[end..];
+    let path_end = after.find(['?', '#']).unwrap_or(after.len());
+    Some((host, &after[..path_end]))
+}
+
+/// Refuse toute URL qui sortirait de GitHub ou des sources officielles.
+pub fn is_allowed_download_url(url: &str) -> bool {
+    let Some((host, path)) = host_and_path(url) else {
+        return false;
+    };
+
+    if GITHUB_HOSTS.contains(&host) {
+        return true;
+    }
+
+    // Un `..` remonterait hors du préfixe autorisé, écrit en clair ou encodé.
+    let lowered = path.to_ascii_lowercase();
+    if lowered.contains("..") || lowered.contains("%2e") {
+        return false;
+    }
+    OFFICIAL_SOURCES
+        .iter()
+        .any(|(allowed, prefix)| host == *allowed && path.starts_with(prefix))
+}
+
+/// Vrai pour une adresse de GitHub : la seule à qui confier le jeton `gh`.
+pub fn is_github_url(url: &str) -> bool {
+    host_and_path(url).is_some_and(|(host, _)| GITHUB_HOSTS.contains(&host))
 }
 
 /// Ne garde que les fichiers qui ont un sens sur le système visé.
@@ -226,6 +264,7 @@ pub fn parse_release(body: &str) -> Result<Release, DebloadError> {
                 name: a.name,
                 url: a.browser_download_url,
                 size: a.size,
+                sha512: None,
             })
             .collect(),
     })
@@ -354,7 +393,7 @@ fn with_retry<T>(
 }
 
 /// Traduit un échec de transport en erreur métier.
-fn transport_error(err: ureq::Error) -> DebloadError {
+pub(crate) fn transport_error(err: ureq::Error) -> DebloadError {
     if is_offline(&err) {
         DebloadError::Offline(err.to_string())
     } else {
@@ -503,12 +542,17 @@ pub fn download(
         return Err(DebloadError::UntrustedUrl(asset.url.clone()));
     }
 
+    // Le jeton ouvre les dépôts privés de l'utilisateur : il ne part que vers
+    // GitHub, quoi que l'appelant ait passé.
+    let token = token.filter(|_| is_github_url(&asset.url));
+
     fetch_to_file(
         download_agent(),
         &asset.url,
         asset.size,
         destination,
         token,
+        asset.sha512.as_deref(),
         on_progress,
     )
 }
@@ -524,6 +568,7 @@ fn fetch_to_file(
     announced_size: u64,
     destination: &Path,
     token: Option<&str>,
+    expected_sha512: Option<&str>,
     on_progress: &dyn Fn(f32, u64, u64),
 ) -> Result<(), DebloadError> {
     // Seule l'ouverture se retente : une fois les octets en train d'arriver,
@@ -556,18 +601,30 @@ fn fetch_to_file(
     // que plus rien ne distinguait d'un fichier complet.
     let partial = partial_path(destination);
 
-    let outcome = write_body(&mut response, &partial, total, on_progress).and_then(|written| {
-        // Un serveur peut fermer proprement en milieu de course : la lecture
-        // rend alors zéro sans erreur, et le fichier paraît fini. Seul le
-        // compte le dit. Sans taille annoncée, il n'y a rien à comparer.
-        if total > 0 && written != total {
-            return Err(DebloadError::Truncated {
-                expected: total,
-                received: written,
-            });
-        }
-        std::fs::rename(&partial, destination).map_err(|e| DebloadError::Io(e.to_string()))
-    });
+    let outcome =
+        write_body(&mut response, &partial, total, on_progress).and_then(|(written, digest)| {
+            // Un serveur peut fermer proprement en milieu de course : la lecture
+            // rend alors zéro sans erreur, et le fichier paraît fini. Seul le
+            // compte le dit. Sans taille annoncée, il n'y a rien à comparer.
+            if total > 0 && written != total {
+                return Err(DebloadError::Truncated {
+                    expected: total,
+                    received: written,
+                });
+            }
+            // Le compte est bon, reste à savoir si ce sont les bons octets : une
+            // source qui publie son empreinte permet de le vérifier.
+            if let Some(expected) = expected_sha512 {
+                if !expected.trim().eq_ignore_ascii_case(&digest) {
+                    let name = destination
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    return Err(DebloadError::ChecksumMismatch(name));
+                }
+            }
+            std::fs::rename(&partial, destination).map_err(|e| DebloadError::Io(e.to_string()))
+        });
 
     // Un seul endroit pour le ménage : quelle que soit la façon dont le
     // transfert a échoué, il ne doit rien rester sur le disque.
@@ -578,7 +635,8 @@ fn fetch_to_file(
     outcome
 }
 
-/// Écrit le corps de la réponse dans un fichier, et rend le compte des octets.
+/// Écrit le corps de la réponse dans un fichier, et rend le compte des octets
+/// avec leur empreinte SHA-512, calculée au fil de l'écriture.
 ///
 /// Le nettoyage en cas d'échec reste à l'appelant : cette fonction ne connaît
 /// qu'un chemin où écrire.
@@ -587,7 +645,10 @@ fn write_body(
     path: &Path,
     total: u64,
     on_progress: &dyn Fn(f32, u64, u64),
-) -> Result<u64, DebloadError> {
+) -> Result<(u64, String), DebloadError> {
+    use sha2::{Digest, Sha512};
+
+    let mut hasher = Sha512::new();
     let mut file = std::fs::File::create(path).map_err(|e| DebloadError::Io(e.to_string()))?;
     let mut reader = response.body_mut().as_reader();
     let mut buffer = vec![0_u8; 64 * 1024];
@@ -604,6 +665,7 @@ fn write_body(
         }
         file.write_all(&buffer[..read])
             .map_err(|e| DebloadError::Io(e.to_string()))?;
+        hasher.update(&buffer[..read]);
         written += read as u64;
 
         let percent = if total > 0 {
@@ -625,7 +687,12 @@ fn write_body(
 
     file.flush().map_err(|e| DebloadError::Io(e.to_string()))?;
 
-    Ok(written)
+    let digest = hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    Ok((written, digest))
 }
 
 /// Le nom du fichier en cours de réception.
@@ -730,6 +797,88 @@ pub fn fetch_repo_info(repo: &RepoRef, token: Option<&str>) -> Result<RepoInfo, 
     parse_repo_info(&body)
 }
 
+/// Un dépôt trouvé par la recherche de GitHub.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RepoHit {
+    /// « owner/repo », tel qu'on l'ajoute au catalogue.
+    pub slug: String,
+    pub description: Option<String>,
+    pub stars: u64,
+}
+
+/// Nombre de dépôts demandés à chaque recherche.
+const SEARCH_SIZE: usize = 10;
+
+/// Décode une réponse de `search/repositories`.
+pub fn parse_search(json: &str) -> Result<Vec<RepoHit>, DebloadError> {
+    #[derive(Deserialize)]
+    struct Raw {
+        items: Vec<Item>,
+    }
+    #[derive(Deserialize)]
+    struct Item {
+        full_name: String,
+        description: Option<String>,
+        stargazers_count: u64,
+    }
+
+    let raw: Raw =
+        serde_json::from_str(json).map_err(|e| DebloadError::GithubFailed(e.to_string()))?;
+    Ok(raw
+        .items
+        .into_iter()
+        .map(|item| RepoHit {
+            slug: item.full_name,
+            description: item
+                .description
+                .map(|d| d.trim().to_string())
+                .filter(|d| !d.is_empty()),
+            stars: item.stargazers_count,
+        })
+        .collect())
+}
+
+/// Cherche des dépôts sur GitHub, les plus étoilés d'abord.
+///
+/// Une requête de moins de deux caractères ne part pas : elle ne rendrait que
+/// du bruit, et l'API de recherche n'accorde que dix appels par minute sans
+/// session `gh`. Une seule tentative : on ne relance pas une recherche que
+/// l'utilisateur a peut-être déjà remplacée par une autre.
+pub fn search_repos(query: &str, token: Option<&str>) -> Result<Vec<RepoHit>, DebloadError> {
+    let text = query.trim();
+    if text.chars().count() < 2 {
+        return Ok(Vec::new());
+    }
+
+    let mut request = agent()
+        .get("https://api.github.com/search/repositories")
+        .query("q", text)
+        .query("per_page", SEARCH_SIZE.to_string())
+        .header("Accept", "application/vnd.github+json")
+        .header("X-GitHub-Api-Version", "2022-11-28");
+    if let Some(token) = token {
+        request = request.header("Authorization", &format!("Bearer {token}"));
+    }
+
+    let body = match request.call() {
+        Ok(mut response) => response
+            .body_mut()
+            .read_to_string()
+            .map_err(|e| DebloadError::GithubFailed(e.to_string()))?,
+        Err(ureq::Error::StatusCode(403)) | Err(ureq::Error::StatusCode(429)) => {
+            return Err(DebloadError::GithubRateLimited);
+        }
+        Err(ureq::Error::StatusCode(code)) => {
+            return Err(DebloadError::GithubFailed(format!(
+                "GitHub a répondu {code}"
+            )));
+        }
+        Err(err) => return Err(transport_error(err)),
+    };
+
+    parse_search(&body)
+}
+
 /// Une taille d'octets telle qu'on la lit dans une phrase.
 pub fn human_size(bytes: u64) -> String {
     const MO: f64 = 1024.0 * 1024.0;
@@ -756,6 +905,7 @@ mod tests {
             name: name.to_string(),
             url: format!("https://github.com/o/r/releases/download/v1/{name}"),
             size: 1024,
+            sha512: None,
         }
     }
 
@@ -784,6 +934,60 @@ mod tests {
         ] {
             assert_eq!(web_homepage(bad), None, "accepté à tort : {bad:?}");
         }
+    }
+
+    #[test]
+    fn reads_the_repos_of_a_search() {
+        // Extrait d'une vraie réponse de `search/repositories`, champs inutiles compris.
+        let hits = parse_search(
+            r#"{"total_count":2,"incomplete_results":false,"items":[
+                {"full_name":"localsend/localsend","name":"localsend","owner":{"login":"localsend"},
+                 "description":"An open-source cross-platform alternative to AirDrop",
+                 "stargazers_count":61234,"archived":false,"html_url":"https://github.com/localsend/localsend"},
+                {"full_name":"someone/thing","name":"thing","owner":{"login":"someone"},
+                 "description":"   ","stargazers_count":3,"archived":true}
+            ]}"#,
+        )
+        .unwrap();
+
+        assert_eq!(
+            hits,
+            vec![
+                RepoHit {
+                    slug: "localsend/localsend".into(),
+                    description: Some(
+                        "An open-source cross-platform alternative to AirDrop".into()
+                    ),
+                    stars: 61234,
+                },
+                RepoHit {
+                    slug: "someone/thing".into(),
+                    description: None,
+                    stars: 3,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn an_empty_search_yields_nothing() {
+        assert_eq!(
+            parse_search(r#"{"total_count":0,"incomplete_results":false,"items":[]}"#).unwrap(),
+            Vec::new()
+        );
+    }
+
+    #[test]
+    fn a_garbled_search_is_a_github_failure() {
+        assert!(matches!(
+            parse_search("<html>"),
+            Err(DebloadError::GithubFailed(_))
+        ));
+    }
+
+    #[test]
+    fn a_too_short_query_does_not_reach_github() {
+        assert_eq!(search_repos(" a ", None).unwrap(), Vec::new());
     }
 
     #[test]
@@ -870,6 +1074,41 @@ mod tests {
         ] {
             assert!(!is_allowed_download_url(url), "accepté à tort : {url}");
         }
+    }
+
+    #[test]
+    fn proton_downloads_are_allowed_only_under_download() {
+        assert!(is_allowed_download_url(
+            "https://proton.me/download/pass/linux/proton-pass_1.45.0_amd64.deb"
+        ));
+        assert!(is_allowed_download_url(
+            "https://proton.me/download/PassDesktop/linux/x64/version.json"
+        ));
+        for url in [
+            "https://proton.me/autre/x.deb",
+            "https://proton.me/downloadx/x.deb",
+            "https://proton.me/download",
+            "https://proton.me/download/../autre/x.deb",
+            "https://proton.me/download/%2e%2e/autre/x.deb",
+            "https://proton.me.evil.com/download/x.deb",
+            "https://evil.me/download/x.deb",
+            "https://proton.me@evil.me/download/x.deb",
+            "http://proton.me/download/x.deb",
+        ] {
+            assert!(!is_allowed_download_url(url), "accepté à tort : {url}");
+        }
+    }
+
+    #[test]
+    fn the_gh_token_only_goes_to_github() {
+        assert!(is_github_url(
+            "https://github.com/o/r/releases/download/v1/a.deb"
+        ));
+        assert!(is_github_url("https://objects.githubusercontent.com/x"));
+        assert!(!is_github_url(
+            "https://proton.me/download/pass/linux/a.deb"
+        ));
+        assert!(!is_github_url("https://evil.com/x"));
     }
 
     #[test]
@@ -1171,6 +1410,7 @@ mod tests {
             body.len() as u64,
             &destination,
             None,
+            None,
             &|_, _, _| {},
         );
         server.join().expect("serveur");
@@ -1196,6 +1436,63 @@ mod tests {
     /// Debload renvoyait `Ok` sur un paquet incomplet — le cache gardait trois
     /// mégaoctets sous le nom d'une release entière. Seule la taille annoncée
     /// par la release permet de trancher.
+    /// L'empreinte SHA-512 de « abc », valeur de référence de la norme FIPS 180-2.
+    const ABC_SHA512: &str = "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f";
+
+    /// Sert « abc » et le récupère en attendant cette empreinte.
+    fn fetch_abc(expected: &str, tag: &str) -> (Result<(), DebloadError>, std::path::PathBuf) {
+        let body = b"abc".to_vec();
+        let (url, server) = slow_server(
+            body.clone(),
+            Duration::from_millis(0),
+            Duration::from_millis(0),
+            None,
+            true,
+        );
+        let agent = build_download_agent(Duration::from_secs(5));
+        let dir = std::env::temp_dir().join(format!("debload-{tag}-{}", std::process::id()));
+        let destination = dir.join("paquet.deb");
+
+        let outcome = fetch_to_file(
+            &agent,
+            &url,
+            body.len() as u64,
+            &destination,
+            None,
+            Some(expected),
+            &|_, _, _| {},
+        );
+        server.join().expect("serveur");
+        (outcome, destination)
+    }
+
+    #[test]
+    fn a_file_matching_its_published_checksum_is_kept() {
+        // Proton écrit l'empreinte en minuscules ; une majuscule ne doit pas
+        // faire échouer un fichier pourtant intact.
+        let (outcome, destination) = fetch_abc(&ABC_SHA512.to_uppercase(), "empreinte-ok");
+        assert!(outcome.is_ok(), "{outcome:?}");
+        assert_eq!(std::fs::read(&destination).unwrap(), b"abc");
+        let _ = std::fs::remove_dir_all(destination.parent().unwrap());
+    }
+
+    #[test]
+    fn a_file_with_the_wrong_checksum_is_refused_and_erased() {
+        let wrong = ABC_SHA512.replace('d', "e");
+        let (outcome, destination) = fetch_abc(&wrong, "empreinte-ko");
+
+        assert!(
+            matches!(outcome, Err(DebloadError::ChecksumMismatch(_))),
+            "{outcome:?}"
+        );
+        assert!(
+            !destination.exists(),
+            "le fichier refusé ne doit pas rester"
+        );
+        assert!(!partial_path(&destination).exists());
+        let _ = std::fs::remove_dir_all(destination.parent().unwrap());
+    }
+
     #[test]
     fn a_short_body_is_refused_even_when_the_protocol_is_content() {
         let body = vec![3_u8; 8 * 1024];
@@ -1216,6 +1513,7 @@ mod tests {
             &url,
             body.len() as u64,
             &destination,
+            None,
             None,
             &|_, _, _| {},
         );
@@ -1267,6 +1565,7 @@ mod tests {
             &url,
             body.len() as u64,
             &destination,
+            None,
             None,
             &|_, _, _| {},
         );

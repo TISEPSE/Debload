@@ -549,8 +549,10 @@ pub async fn download_from_repo(
     let settings_path = state.settings_path.clone();
     let cache_path = state.release_cache_path.clone();
     let downloads_dir = state.downloads_dir.clone();
+    let catalog_path = state.catalog_path.clone();
 
     tauri::async_runtime::spawn_blocking(move || {
+        let catalog = repos::load_catalog(&catalog_path);
         let user = repos::load_user(&repos_path);
         let settings = settings::load(&settings_path);
 
@@ -571,6 +573,7 @@ pub async fn download_from_repo(
 
         repo_ops::fetch_asset(
             runner.as_ref(),
+            &catalog,
             &user,
             &settings,
             &cache_path,
@@ -1285,7 +1288,7 @@ pub fn list_repos(state: State<'_, AppState>) -> Result<Vec<RepoRow>, DebloadErr
     let platform = settings::load(&state.settings_path).platform_or_detected();
     let apps = registry_snapshot(state.runner.as_ref(), platform);
     let hist = history::load(&state.history_path);
-    let rows = repo_ops::rows(
+    let mut rows = repo_ops::rows(
         state.runner.as_ref(),
         &catalog,
         &user,
@@ -1293,6 +1296,18 @@ pub fn list_repos(state: State<'_, AppState>) -> Result<Vec<RepoRow>, DebloadErr
         &apps,
         &hist,
     );
+
+    let path_var = std::env::var_os("PATH");
+    let mut probe = crate::elsewhere::Probe {
+        runner: state.runner.as_ref(),
+        platform,
+        home: &state.home_dir,
+        path_var: path_var.as_deref(),
+        applications_dir: &state.applications_dir,
+        skip: Vec::new(),
+        debian: None,
+    };
+    repo_ops::mark_elsewhere(&mut rows, &mut probe);
 
     // Un dépôt retiré n'a plus de raison d'occuper le cache.
     let slugs: Vec<String> = rows.iter().map(|r| r.slug.clone()).collect();
@@ -1328,7 +1343,7 @@ pub async fn refresh_repo(
         let platform = settings.platform_or_detected();
         let apps = registry_snapshot(runner.as_ref(), platform);
 
-        repo_ops::refresh(
+        let release = repo_ops::refresh(
             runner.as_ref(),
             &catalog,
             &user,
@@ -1337,7 +1352,19 @@ pub async fn refresh_repo(
             &cache_path,
             &slug,
             force,
-        )
+        )?;
+
+        // Un paquet reconnu sans que Debload l'ait posé : on retient son nom,
+        // pour que la ligne se dise installée dès la prochaine lecture du
+        // catalogue, sans attendre GitHub. L'historique, lui, n'en sait rien :
+        // Debload ne proposera pas de retirer ce qu'il n'a pas installé.
+        if let Some(detected) = &release.detected {
+            let mut user = repos::load_user(&repos_path);
+            user.remember_package(&slug, &detected.package);
+            repos::save_user(&repos_path, &user)?;
+        }
+
+        Ok(release)
     })
     .await
     .map_err(|e| DebloadError::Io(e.to_string()))?
@@ -1378,6 +1405,28 @@ pub async fn add_repo(input: String, state: State<'_, AppState>) -> Result<Strin
     .map_err(|e| DebloadError::Io(e.to_string()))?
 }
 
+/// Cherche des dépôts sur GitHub, pour ce que le catalogue ne connaît pas.
+#[tauri::command]
+pub async fn search_github(
+    query: String,
+    state: State<'_, AppState>,
+) -> Result<Vec<github::RepoHit>, DebloadError> {
+    let runner = state.runner.clone();
+    let settings_path = state.settings_path.clone();
+
+    tauri::async_runtime::spawn_blocking(move || {
+        // La session `gh` triple le quota de recherche : dix appels par minute
+        // sans elle, trente avec.
+        let token = settings::load(&settings_path)
+            .use_gh_token
+            .then(|| github::cached_gh_token(runner.as_ref()))
+            .flatten();
+        github::search_repos(&query, token.as_deref())
+    })
+    .await
+    .map_err(|e| DebloadError::Io(e.to_string()))?
+}
+
 /// Retire un dépôt : définitivement s'il avait été ajouté à la main, en le
 /// masquant s'il vient du catalogue livré.
 #[tauri::command]
@@ -1403,8 +1452,10 @@ pub async fn prepare_from_repo(
     let cache_dir = state.cache_dir.clone();
     let settings_path = state.settings_path.clone();
     let cache_path = state.release_cache_path.clone();
+    let catalog_path = state.catalog_path.clone();
 
     tauri::async_runtime::spawn_blocking(move || {
+        let catalog = repos::load_catalog(&catalog_path);
         let mut user = repos::load_user(&repos_path);
         let settings = settings::load(&settings_path);
 
@@ -1425,6 +1476,7 @@ pub async fn prepare_from_repo(
 
         repo_ops::prepare(
             runner.as_ref(),
+            &catalog,
             &mut user,
             &repos_path,
             &cache_dir,

@@ -1,10 +1,16 @@
-import { ArrowClockwise, DownloadSimple, Tag, Terminal } from "@phosphor-icons/react";
+import {
+  ArrowClockwise,
+  DownloadSimple,
+  Tag,
+  Terminal,
+} from "@phosphor-icons/react";
 
 import { Avatar } from "./Avatar";
 import { LogPanel } from "./LogPanel";
 import { ProgressBar } from "./ProgressBar";
 import { StatusLine } from "./StatusLine";
-import type { LogLine } from "../lib/types";
+import { elsewhereLabel } from "../lib/elsewhere";
+import type { Elsewhere, LogLine } from "../lib/types";
 
 export interface NpmCardProps {
   name: string;
@@ -17,6 +23,11 @@ export interface NpmCardProps {
   version?: string | null;
   /** Version installée par Debload, ou `null` s'il n'a rien posé. */
   installed: string | null;
+  /**
+   * Ce qui porte déjà ce nom sur la machine sans venir de npm, comme Claude
+   * Code installé par apt : la carte le dit au lieu de proposer d'installer.
+   */
+  elsewhere?: Elsewhere | null;
   /** Vrai pendant que ce paquet s'installe. */
   busy: boolean;
   /** Vrai quand une autre opération travaille : npm verrouille son dossier. */
@@ -40,19 +51,48 @@ export function NpmCard({
   owner,
   version = null,
   installed,
+  elsewhere = null,
   busy,
   disabled,
   failure,
   onInstall,
 }: NpmCardProps) {
-  const outdated = installed !== null && version !== null && version !== installed;
+  const outdated =
+    installed !== null && version !== null && version !== installed;
 
   const action = () => {
-    if (busy) return <ProgressBar progress={null} fallbackLabel="Installation…" />;
+    if (busy)
+      return <ProgressBar progress={null} fallbackLabel="Installation…" />;
 
     // Déjà là, dans sa dernière version : rien à proposer, la carte le dit.
     if (installed !== null && !outdated) {
       return <StatusLine tone="current">Installé ({installed})</StatusLine>;
+    }
+
+    // Déjà là sous une autre forme : une seconde copie par npm se
+    // disputerait la même commande. On le dit, et l'installation reste
+    // possible, en retrait, pour qui sait ce qu'il fait.
+    if (installed === null && elsewhere) {
+      return (
+        <div className="tile__elsewhere">
+          <StatusLine tone="current">{elsewhereLabel(elsewhere)}</StatusLine>
+          {elsewhere.location && (
+            <code className="result__path" title={elsewhere.location}>
+              {elsewhere.location}
+            </code>
+          )}
+          <button
+            type="button"
+            className="btn btn-secondary"
+            disabled={disabled}
+            aria-label={`Installer quand même ${name} avec npm`}
+            onClick={onInstall}
+          >
+            <DownloadSimple size={16} aria-hidden="true" />
+            Installer quand même
+          </button>
+        </div>
+      );
     }
 
     const verb = installed === null ? "Installer" : "Mettre à jour";

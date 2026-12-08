@@ -47,6 +47,18 @@ export interface RepoAsset {
   name: string;
   url: string;
   size: number;
+  /** L'empreinte SHA-512 publiée par une source officielle, absente pour GitHub. */
+  sha512?: string | null;
+}
+
+/** Un logiciel déjà présent sur la machine sans être passé par Debload. */
+export interface Elsewhere {
+  /** D'où il vient, en un mot : « apt », « snap », « cargo »… quand on le sait. */
+  source: string | null;
+  /** Sa version, quand le gestionnaire qui l'a posé la donne. */
+  version: string | null;
+  /** La commande ou l'application trouvée, le dossier personnel écrit « ~ ». */
+  location: string | null;
 }
 
 /** Une ligne de la page « Dépôts », avant tout appel réseau. */
@@ -72,6 +84,21 @@ export interface RepoRow {
    * liste, à la différence d'un dépôt ajouté à la main.
    */
   bundled: boolean;
+  /** Ce qui porte déjà ce nom ici sans venir de Debload, quand rien n'est installé par lui. */
+  elsewhere: Elsewhere | null;
+  /**
+   * D'où viennent les versions : un dépôt GitHub, ou le flux officiel de
+   * l'éditeur (Proton Pass), qui n'a pas de page GitHub à ouvrir.
+   */
+  source: "github" | "feed";
+}
+
+/** Un dépôt trouvé par la recherche de GitHub. */
+export interface RepoHit {
+  /** « owner/repo », tel qu'on l'ajoute au catalogue. */
+  slug: string;
+  description: string | null;
+  stars: number;
 }
 
 /** Ce que GitHub ajoute à une ligne. */
@@ -89,6 +116,11 @@ export interface RepoRelease {
   stale: boolean;
   /** Vrai si Debload sait installer ce fichier sur ce système. */
   installable: boolean;
+  /**
+   * Le paquet de cette release, trouvé installé sans que Debload le sache
+   * (apt, ou un `.deb` installé à la main). `null` sinon.
+   */
+  detected: { package: string; version: string } | null;
 }
 
 /** Un paquet npm global, tel que npm le voit. */

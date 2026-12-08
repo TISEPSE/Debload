@@ -33,8 +33,13 @@ pub enum DebloadError {
     Offline(String),
     /// Échec générique côté GitHub, message conservé.
     GithubFailed(String),
-    /// Une URL de téléchargement sortant des hôtes GitHub.
+    /// Une URL de téléchargement hors de GitHub et des sources officielles.
     UntrustedUrl(String),
+    /// Le fichier reçu ne correspond pas à l'empreinte que la source publie :
+    /// altéré en route, ou pas celui annoncé. Il a été effacé.
+    ChecksumMismatch(String),
+    /// Le flux de versions d'une source officielle est illisible ou injoignable.
+    FeedFailed(String),
     /// Plusieurs paquets conviennent : à l'utilisateur de trancher.
     AssetChoiceRequired,
     /// L'utilisateur a fermé l'invite polkit.
@@ -76,7 +81,15 @@ impl std::fmt::Display for DebloadError {
             ),
             Self::Offline(m) => write!(f, "GitHub est injoignable : {m}"),
             Self::GithubFailed(m) => write!(f, "GitHub : {m}"),
-            Self::UntrustedUrl(u) => write!(f, "Téléchargement refusé, hors de GitHub : {u}"),
+            Self::UntrustedUrl(u) => write!(
+                f,
+                "Téléchargement refusé, hors des sources autorisées : {u}"
+            ),
+            Self::ChecksumMismatch(n) => write!(
+                f,
+                "Le fichier reçu ne correspond pas à l'empreinte publiée : {n}"
+            ),
+            Self::FeedFailed(m) => write!(f, "Source officielle : {m}"),
             Self::AssetChoiceRequired => write!(f, "Plusieurs paquets conviennent : choisis-en un"),
             Self::AuthCancelled => write!(f, "Authentification annulée"),
             Self::DpkgLocked => write!(f, "Une autre opération apt est en cours"),

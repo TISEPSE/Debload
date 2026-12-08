@@ -17,6 +17,7 @@ import { StatusLine } from "./StatusLine";
 import { openRepoPage, openWebsite } from "../lib/api";
 import { ordinal, type Job, type JobState } from "../lib/queue";
 import type { ReleaseState } from "../lib/useReleases";
+import { elsewhereLabel } from "../lib/elsewhere";
 import type { RepoRow } from "../lib/types";
 
 export type { ReleaseState };
@@ -70,7 +71,8 @@ export function sinceLabel(checkedAt: number, now = Date.now()): string {
 export function siteLabel(url: string): string {
   try {
     const parsed = new URL(url);
-    const path = parsed.pathname === "/" ? "" : parsed.pathname.replace(/\/$/, "");
+    const path =
+      parsed.pathname === "/" ? "" : parsed.pathname.replace(/\/$/, "");
     return parsed.host.replace(/^www\./, "") + path;
   } catch {
     return url;
@@ -114,12 +116,18 @@ export function RepoLine({
   }, [choose]);
 
   const ready = state.status === "ready" ? state.release : null;
+  /**
+   * La version présente ici : celle que Debload connaît, ou à défaut celle du
+   * paquet que la release a reconnu, installé sans lui.
+   */
+  const installed = row.installed ?? ready?.detected?.version ?? null;
   const hasAssets = (ready?.assets.length ?? 0) > 0;
   const severalAssets = (ready?.assets.length ?? 0) > 1;
 
   /** Ce que la carte annonce : à jour, mise à jour, ou rien quand le bouton suffit. */
   const verdict = () => {
-    if (state.status === "loading") return <StatusLine tone="waiting">Vérification…</StatusLine>;
+    if (state.status === "loading")
+      return <StatusLine tone="waiting">Vérification…</StatusLine>;
 
     // Une panne passagère n'est pas une erreur à traiter : Debload s'en
     // occupe déjà, la ligne le dit sans rien demander.
@@ -137,17 +145,28 @@ export function RepoLine({
     }
 
     if (!hasAssets) {
-      return <StatusLine tone="neutral">Aucun fichier utilisable dans {ready!.tag}</StatusLine>;
+      return (
+        <StatusLine tone="neutral">
+          Aucun fichier utilisable dans {ready!.tag}
+        </StatusLine>
+      );
     }
     if (ready!.updateAvailable) {
       return (
         <StatusLine tone="update">
-          {ready!.tag} disponible (installé : {row.installed})
+          {ready!.tag} disponible (installé : {installed})
         </StatusLine>
       );
     }
-    if (row.installed) {
-      return <StatusLine tone="current">À jour ({row.installed})</StatusLine>;
+    if (installed) {
+      return <StatusLine tone="current">À jour ({installed})</StatusLine>;
+    }
+    // Rien d'installé par Debload, mais quelque chose porte déjà ce nom ici :
+    // la carte le dit, sans quoi elle laisserait croire qu'il manque.
+    if (row.elsewhere) {
+      return (
+        <StatusLine tone="current">{elsewhereLabel(row.elsewhere)}</StatusLine>
+      );
     }
     // Rien d'installé : le bouton « Installer » ou « Télécharger » le dit déjà,
     // la carte n'a pas besoin d'une ligne de plus.
@@ -165,11 +184,17 @@ export function RepoLine({
       case "queued":
         return (
           <StatusLine tone="waiting">
-            {position ? `En attente (${ordinal(position)} de la file)` : "En attente"}
+            {position
+              ? `En attente (${ordinal(position)} de la file)`
+              : "En attente"}
           </StatusLine>
         );
       case "ready":
-        return <StatusLine tone="waiting">Téléchargé, en attente d'installation</StatusLine>;
+        return (
+          <StatusLine tone="waiting">
+            Téléchargé, en attente d'installation
+          </StatusLine>
+        );
       case "done":
         return <StatusLine tone="current">Installé</StatusLine>;
       case "saved":
@@ -186,8 +211,15 @@ export function RepoLine({
     }
   };
 
+  /**
+   * Vrai quand le logiciel est déjà là sans venir de Debload : le bouton
+   * passe en retrait, pour ne pas inviter à en poser une seconde copie.
+   */
+  const presentElsewhere = installed === null && row.elsewhere !== null;
+
   const actionLabel = () => {
     if (ready && !ready.installable) return "Télécharger";
+    if (presentElsewhere) return "Installer quand même";
     return ready?.updateAvailable ? "Mettre à jour" : "Installer";
   };
 
@@ -195,7 +227,8 @@ export function RepoLine({
    * Vrai quand il n'y a rien à installer ici : l'application est là, dans sa
    * dernière version. La ligne n'a plus qu'à proposer de la retirer.
    */
-  const settled = row.installed !== null && ready !== null && !ready.updateAvailable;
+  const settled =
+    installed !== null && ready !== null && !ready.updateAvailable;
 
   /**
    * Le bouton principal : lancer, sortir de la file, ou rien du tout.
@@ -211,9 +244,11 @@ export function RepoLine({
       return (
         <button
           type="button"
-          className="btn btn-primary"
+          className={presentElsewhere ? "btn btn-secondary" : "btn btn-primary"}
           disabled={!hasAssets}
-          onClick={() => (severalAssets ? setChoosing((open) => !open) : onInstall(null))}
+          onClick={() =>
+            severalAssets ? setChoosing((open) => !open) : onInstall(null)
+          }
         >
           {severalAssets ? (
             <ListBullets size={16} aria-hidden="true" />
@@ -251,7 +286,7 @@ export function RepoLine({
   };
 
   /** Vrai quand « Désinstaller » est là mais ne peut rien faire, par nature. */
-  const uninstallBlocked = !job && row.installed !== null && !row.removable;
+  const uninstallBlocked = !job && installed !== null && !row.removable;
   const hintId = `hint-${row.slug.replace(/[^a-zA-Z0-9_-]/g, "-")}`;
   const homepage = row.homepage;
   const statusLine = job ? queueVerdict(job.state) : verdict();
@@ -292,7 +327,9 @@ export function RepoLine({
           </div>
         </header>
 
-        {row.description && <p className="tile__description">{row.description}</p>}
+        {row.description && (
+          <p className="tile__description">{row.description}</p>
+        )}
         {/* Pas de ligne vide quand il n'y a rien à dire : la carte reste compacte. */}
         {statusLine && <p className="tile__status">{statusLine}</p>}
 
@@ -307,11 +344,17 @@ export function RepoLine({
         )}
 
         {job?.state.phase === "downloading" && (
-          <ProgressBar progress={job.state.progress} fallbackLabel="Téléchargement…" />
+          <ProgressBar
+            progress={job.state.progress}
+            fallbackLabel="Téléchargement…"
+          />
         )}
 
         {job?.state.phase === "installing" && (
-          <ProgressBar progress={job.state.progress} fallbackLabel="Installation…" />
+          <ProgressBar
+            progress={job.state.progress}
+            fallbackLabel="Installation…"
+          />
         )}
 
         {job?.state.phase === "failed" && job.state.logs.length > 0 && (
@@ -356,20 +399,41 @@ export function RepoLine({
           {/* La description ne dit pas tout : le dépôt est à un clic, juste à
               côté du geste d'installer. Si le navigateur ne s'ouvre pas, il
               n'y a rien de plus à faire ici. */}
-          <button
-            type="button"
-            className="btn btn-secondary tile__github"
-            aria-label={`Voir ${row.label} sur GitHub`}
-            title="Voir sur GitHub"
-            onClick={() => void openRepoPage(row.owner, row.repo).catch(() => {})}
-          >
-            <GithubLogo size={16} aria-hidden="true" />
-            GitHub
-          </button>
+          {row.source === "feed" ? (
+            // Pas de dépôt derrière une source officielle : on renvoie au site
+            // de l'éditeur, d'où viennent les paquets.
+            row.homepage && (
+              <button
+                type="button"
+                className="btn btn-secondary tile__github"
+                aria-label={`Site officiel de ${row.label}`}
+                title="Voir le site officiel"
+                onClick={() =>
+                  void openWebsite(row.homepage!).catch(() => {})
+                }
+              >
+                <Globe size={16} aria-hidden="true" />
+                Site officiel
+              </button>
+            )
+          ) : (
+            <button
+              type="button"
+              className="btn btn-secondary tile__github"
+              aria-label={`Voir ${row.label} sur GitHub`}
+              title="Voir sur GitHub"
+              onClick={() =>
+                void openRepoPage(row.owner, row.repo).catch(() => {})
+              }
+            >
+              <GithubLogo size={16} aria-hidden="true" />
+              GitHub
+            </button>
+          )}
 
           {/* Désinstaller retire l'application ; Retirer retire le dépôt de la
               liste. Deux gestes différents, qui peuvent se côtoyer. */}
-          {!job && row.installed !== null && (
+          {!job && installed !== null && (
             <button
               type="button"
               className="btn btn-danger tile__icon"

@@ -18,6 +18,8 @@ const row: RepoRow = {
   installed: "0.1.8",
   removable: true,
   bundled: true,
+  elsewhere: null,
+  source: "github",
 };
 
 /** Un état « abouti », dont on ajuste ce qu'on veut éprouver. */
@@ -30,11 +32,18 @@ function release(over: Partial<RepoRelease> = {}): ReleaseState {
       version: "0.1.9",
       publishedAt: null,
       prerelease: false,
-      assets: [{ name: "MailFlow_0.1.9_amd64.deb", url: "https://github.com/x", size: 1 }],
+      assets: [
+        {
+          name: "MailFlow_0.1.9_amd64.deb",
+          url: "https://github.com/x",
+          size: 1,
+        },
+      ],
       updateAvailable: true,
       checkedAt: Math.floor(Date.now() / 1000),
       stale: false,
       installable: true,
+      detected: null,
       ...over,
     },
   };
@@ -43,7 +52,12 @@ function release(over: Partial<RepoRelease> = {}): ReleaseState {
 const noop = () => {};
 
 /** Un dépôt du catalogue jamais installé ici. */
-const fresh: RepoRow = { ...row, package: null, installed: null, removable: false };
+const fresh: RepoRow = {
+  ...row,
+  package: null,
+  installed: null,
+  removable: false,
+};
 
 const info: DebInfo = {
   package: "mail-flow",
@@ -64,7 +78,14 @@ function job(state: JobState): Job {
 
 describe("RepoLine", () => {
   it("annonce une mise à jour et la version installée", () => {
-    render(<RepoLine row={row} state={release()} onInstall={noop} onUninstall={noop} />);
+    render(
+      <RepoLine
+        row={row}
+        state={release()}
+        onInstall={noop}
+        onUninstall={noop}
+      />,
+    );
     expect(screen.getByText(/v0\.1\.9 disponible/)).toBeTruthy();
     expect(screen.getByText(/installé : 0\.1\.8/)).toBeTruthy();
     expect(screen.getByRole("button", { name: /mettre à jour/i })).toBeTruthy();
@@ -100,9 +121,84 @@ describe("RepoLine", () => {
     expect(screen.getByRole("button", { name: /^installer$/i })).toBeTruthy();
   });
 
+  it("dit qu'un logiciel est déjà là sans Debload, et met l'installation en retrait", () => {
+    const onInstall = vi.fn();
+    render(
+      <RepoLine
+        row={{
+          ...fresh,
+          elsewhere: {
+            source: "snap",
+            version: null,
+            location: "/snap/bin/mailflow",
+          },
+        }}
+        state={release({ updateAvailable: false })}
+        onInstall={onInstall}
+        onUninstall={noop}
+      />,
+    );
+
+    expect(screen.getByText("Déjà installé via snap")).toBeTruthy();
+    const button = screen.getByRole("button", {
+      name: /installer quand même/i,
+    });
+    expect(button.className).toContain("btn-secondary");
+    fireEvent.click(button);
+    expect(onInstall).toHaveBeenCalledWith(null);
+  });
+
+  it("reconnaît un paquet installé sans Debload et propose sa mise à jour", () => {
+    const onInstall = vi.fn();
+    render(
+      <RepoLine
+        row={{
+          ...fresh,
+          elsewhere: { source: "apt", version: "0.1.8", location: null },
+        }}
+        state={release({
+          detected: { package: "mail-flow", version: "0.1.8" },
+        })}
+        onInstall={onInstall}
+        onUninstall={noop}
+      />,
+    );
+
+    expect(screen.getByText(/v0\.1\.9 disponible \(installé : 0\.1\.8\)/)).toBeTruthy();
+    const button = screen.getByRole("button", { name: /mettre à jour/i });
+    // C'est une vraie mise à jour, pas une seconde copie : le geste est mis en avant.
+    expect(button.className).toContain("btn-primary");
+    fireEvent.click(button);
+    expect(onInstall).toHaveBeenCalledWith(null);
+  });
+
+  it("dit « à jour » d'un paquet installé sans Debload, sans proposer de l'installer", () => {
+    render(
+      <RepoLine
+        row={fresh}
+        state={release({
+          updateAvailable: false,
+          detected: { package: "mail-flow", version: "0.1.9" },
+        })}
+        onInstall={noop}
+        onUninstall={noop}
+      />,
+    );
+
+    expect(screen.getByText(/à jour \(0\.1\.9\)/i)).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /^installer/i })).toBeNull();
+  });
+
   it("installe directement quand un seul paquet convient", () => {
     const onInstall = vi.fn();
-    render(<RepoLine row={row} state={release()} onInstall={onInstall} onUninstall={noop} />);
+    render(
+      <RepoLine
+        row={row}
+        state={release()}
+        onInstall={onInstall}
+        onUninstall={noop}
+      />,
+    );
     fireEvent.click(screen.getByRole("button", { name: /mettre à jour/i }));
     expect(onInstall).toHaveBeenCalledWith(null);
   });
@@ -116,7 +212,14 @@ describe("RepoLine", () => {
       ],
     });
 
-    render(<RepoLine row={row} state={state} onInstall={onInstall} onUninstall={noop} />);
+    render(
+      <RepoLine
+        row={row}
+        state={state}
+        onInstall={onInstall}
+        onUninstall={noop}
+      />,
+    );
 
     fireEvent.click(screen.getByRole("button", { name: /choisir/i }));
     expect(onInstall).not.toHaveBeenCalled();
@@ -135,7 +238,13 @@ describe("RepoLine", () => {
     });
 
     render(
-      <RepoLine row={row} state={state} onInstall={onInstall} onUninstall={noop} choose />,
+      <RepoLine
+        row={row}
+        state={state}
+        onInstall={onInstall}
+        onUninstall={noop}
+        choose
+      />,
     );
 
     // Pas de clic sur « Choisir… » : le dépôt vient d'être collé pour être installé.
@@ -145,9 +254,20 @@ describe("RepoLine", () => {
 
   it("désactive l'action quand la release n'a aucun fichier utilisable", () => {
     const state = release({ assets: [], updateAvailable: false });
-    render(<RepoLine row={fresh} state={state} onInstall={noop} onUninstall={noop} />);
-    expect(screen.getByText(/aucun fichier utilisable dans v0\.1\.9/i)).toBeTruthy();
-    const button = screen.getByRole("button", { name: /^installer$/i }) as HTMLButtonElement;
+    render(
+      <RepoLine
+        row={fresh}
+        state={state}
+        onInstall={noop}
+        onUninstall={noop}
+      />,
+    );
+    expect(
+      screen.getByText(/aucun fichier utilisable dans v0\.1\.9/i),
+    ).toBeTruthy();
+    const button = screen.getByRole("button", {
+      name: /^installer$/i,
+    }) as HTMLButtonElement;
     expect(button.disabled).toBe(true);
   });
 
@@ -166,7 +286,9 @@ describe("RepoLine", () => {
     );
 
     expect(screen.getByText(/en attente \(2ᵉ de la file\)/i)).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: /retirer de la file/i }));
+    fireEvent.click(
+      screen.getByRole("button", { name: /retirer de la file/i }),
+    );
     expect(onCancel).toHaveBeenCalled();
   });
 
@@ -177,7 +299,11 @@ describe("RepoLine", () => {
         state={release()}
         job={job({
           phase: "downloading",
-          progress: { phase: "download", percent: 68, message: "Téléchargement" },
+          progress: {
+            phase: "download",
+            percent: 68,
+            message: "Téléchargement",
+          },
         })}
         onInstall={noop}
         onCancel={noop}
@@ -185,9 +311,13 @@ describe("RepoLine", () => {
       />,
     );
 
-    expect(screen.getByRole("progressbar").getAttribute("aria-valuenow")).toBe("68");
+    expect(screen.getByRole("progressbar").getAttribute("aria-valuenow")).toBe(
+      "68",
+    );
     // Rien à interrompre une fois les octets partis.
-    expect(screen.queryByRole("button", { name: /retirer de la file/i })).toBeNull();
+    expect(
+      screen.queryByRole("button", { name: /retirer de la file/i }),
+    ).toBeNull();
   });
 
   it("dit qu'un paquet téléchargé attend qu'apt se libère", () => {
@@ -218,7 +348,9 @@ describe("RepoLine", () => {
 
     expect(screen.getByRole("progressbar")).toBeTruthy();
     expect(screen.getByText(/installation…/i)).toBeTruthy();
-    expect(screen.queryByRole("button", { name: /retirer de la file/i })).toBeNull();
+    expect(
+      screen.queryByRole("button", { name: /retirer de la file/i }),
+    ).toBeNull();
   });
 
   it("laisse relancer une ligne en échec, sans cacher la sortie d'apt", () => {
@@ -250,13 +382,18 @@ describe("RepoLine", () => {
       <RepoLine
         row={row}
         state={release({ installable: false })}
-        job={job({ phase: "saved", path: "/home/b/Téléchargements/MailFlow.msi" })}
+        job={job({
+          phase: "saved",
+          path: "/home/b/Téléchargements/MailFlow.msi",
+        })}
         onInstall={noop}
         onCancel={noop}
         onUninstall={noop}
       />,
     );
-    expect(screen.getByText("/home/b/Téléchargements/MailFlow.msi")).toBeTruthy();
+    expect(
+      screen.getByText("/home/b/Téléchargements/MailFlow.msi"),
+    ).toBeTruthy();
   });
 
   it("propose de télécharger là où Debload ne sait pas installer", () => {
@@ -275,7 +412,14 @@ describe("RepoLine", () => {
 
   it("propose de mettre à jour et de désinstaller côte à côte", () => {
     const onUninstall = vi.fn();
-    render(<RepoLine row={row} state={release()} onInstall={noop} onUninstall={onUninstall} />);
+    render(
+      <RepoLine
+        row={row}
+        state={release()}
+        onInstall={noop}
+        onUninstall={onUninstall}
+      />,
+    );
 
     // Deux gestes distincts sur une même ligne : poser la nouvelle version,
     // ou retirer celle qui est là.
@@ -315,12 +459,19 @@ describe("RepoLine", () => {
     // sous la ligne, et reliée au bouton pour le lecteur d'écran.
     const hintId = button.getAttribute("aria-describedby");
     expect(hintId).toBeTruthy();
-    expect(document.getElementById(hintId!)!.textContent).toMatch(/ne peut pas la retirer/i);
+    expect(document.getElementById(hintId!)!.textContent).toMatch(
+      /ne peut pas la retirer/i,
+    );
   });
 
   it("se présente en carte, avec l'avatar du propriétaire du dépôt", () => {
     const { container } = render(
-      <RepoLine row={row} state={release()} onInstall={noop} onUninstall={noop} />,
+      <RepoLine
+        row={row}
+        state={release()}
+        onInstall={noop}
+        onUninstall={noop}
+      />,
     );
     // La même carte que l'onglet npm : une grille montre plus de dépôts qu'une liste.
     expect(container.querySelector("li > .tile")).not.toBeNull();
@@ -336,8 +487,17 @@ describe("RepoLine", () => {
   it("ouvre le dépôt sur GitHub d'un clic", () => {
     // La description seule ne dit pas tout : le dépôt est à un clic.
     openUrl.mockResolvedValue(undefined);
-    render(<RepoLine row={row} state={release()} onInstall={noop} onUninstall={noop} />);
-    const github = screen.getByRole("button", { name: "Voir MailFlow sur GitHub" });
+    render(
+      <RepoLine
+        row={row}
+        state={release()}
+        onInstall={noop}
+        onUninstall={noop}
+      />,
+    );
+    const github = screen.getByRole("button", {
+      name: "Voir MailFlow sur GitHub",
+    });
     // Un vrai bouton, écrit comme son voisin, pas une icône minuscule.
     expect(github.textContent).toBe("GitHub");
     // Juste à côté du bouton principal, là où se prend la décision d'installer.
@@ -346,6 +506,32 @@ describe("RepoLine", () => {
     );
     fireEvent.click(github);
     expect(openUrl).toHaveBeenCalledWith("https://github.com/TISEPSE/MailFlow");
+  });
+
+  it("renvoie au site officiel, pas à GitHub, pour une source hors GitHub", () => {
+    openUrl.mockClear();
+    render(
+      <RepoLine
+        row={{
+          ...fresh,
+          slug: "ProtonMail/proton-pass",
+          owner: "ProtonMail",
+          repo: "proton-pass",
+          label: "Proton Pass",
+          homepage: "https://proton.me/pass",
+          source: "feed",
+        }}
+        state={release()}
+        onInstall={noop}
+        onUninstall={noop}
+      />,
+    );
+
+    expect(screen.queryByRole("button", { name: /sur github/i })).toBeNull();
+    fireEvent.click(
+      screen.getByRole("button", { name: /site officiel de proton pass/i }),
+    );
+    expect(openUrl).toHaveBeenCalledWith("https://proton.me/pass");
   });
 
   it("affiche le site du projet et l'ouvre d'un clic", () => {
@@ -360,7 +546,9 @@ describe("RepoLine", () => {
     );
     // L'adresse se lit sans son protocole, et reste entière pour le navigateur.
     expect(screen.getByText("localsend.org")).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: "Visiter le site de MailFlow" }));
+    fireEvent.click(
+      screen.getByRole("button", { name: "Visiter le site de MailFlow" }),
+    );
     expect(openUrl).toHaveBeenCalledWith("https://www.localsend.org/");
   });
 
@@ -389,34 +577,55 @@ describe("RepoLine", () => {
     const uninstall = screen.getByRole("button", { name: "Désinstaller" });
     expect(uninstall.textContent).toBe("");
     expect(uninstall.getAttribute("title")).toBe("Désinstaller");
-    expect(screen.getByRole("button", { name: "Retirer" }).textContent).toBe("");
-    // Seuls le geste principal et GitHub restent écrits en toutes lettres.
-    expect(screen.getByRole("button", { name: /mettre à jour/i }).textContent).toBe(
-      "Mettre à jour",
+    expect(screen.getByRole("button", { name: "Retirer" }).textContent).toBe(
+      "",
     );
+    // Seuls le geste principal et GitHub restent écrits en toutes lettres.
+    expect(
+      screen.getByRole("button", { name: /mettre à jour/i }).textContent,
+    ).toBe("Mettre à jour");
   });
 
   it("ne montre aucun site quand le dépôt n'en déclare pas", () => {
-    render(<RepoLine row={row} state={release()} onInstall={noop} onUninstall={noop} />);
-    expect(screen.queryByRole("button", { name: /visiter le site/i })).toBeNull();
+    render(
+      <RepoLine
+        row={row}
+        state={release()}
+        onInstall={noop}
+        onUninstall={noop}
+      />,
+    );
+    expect(
+      screen.queryByRole("button", { name: /visiter le site/i }),
+    ).toBeNull();
   });
 
   it("garde le lien vers GitHub même quand la vérification échoue", () => {
     render(
       <RepoLine
         row={row}
-        state={{ status: "error", message: "TISEPSE/MailFlow n'a publié aucune release." }}
+        state={{
+          status: "error",
+          message: "TISEPSE/MailFlow n'a publié aucune release.",
+        }}
         onInstall={noop}
         onUninstall={noop}
       />,
     );
-    expect(screen.getByRole("button", { name: "Voir MailFlow sur GitHub" })).toBeTruthy();
+    expect(
+      screen.getByRole("button", { name: "Voir MailFlow sur GitHub" }),
+    ).toBeTruthy();
   });
 
   it("ne laisse retirer de la liste qu'un dépôt ajouté à la main", () => {
     const onForget = vi.fn();
     const { unmount } = render(
-      <RepoLine row={row} state={release()} onInstall={noop} onUninstall={noop} />,
+      <RepoLine
+        row={row}
+        state={release()}
+        onInstall={noop}
+        onUninstall={noop}
+      />,
     );
     // Une entrée du catalogue livré reviendrait à la mise à jour suivante :
     // rien ne propose de l'enlever.
@@ -478,17 +687,24 @@ describe("RepoLine", () => {
       stale: true,
       checkedAt: Math.floor(Date.now() / 1000) - 7200,
     });
-    render(<RepoLine row={row} state={state} onInstall={noop} onUninstall={noop} />);
+    render(
+      <RepoLine row={row} state={state} onInstall={noop} onUninstall={noop} />,
+    );
 
     expect(screen.getByText(/v0\.1\.9 disponible/)).toBeTruthy();
-    expect(screen.getByText(/hors ligne, dernière vérification il y a 2 h/i)).toBeTruthy();
+    expect(
+      screen.getByText(/hors ligne, dernière vérification il y a 2 h/i),
+    ).toBeTruthy();
   });
 
   it("affiche sans bouton une erreur définitive", () => {
     render(
       <RepoLine
         row={row}
-        state={{ status: "error", message: "TISEPSE/MailFlow n'a publié aucune release." }}
+        state={{
+          status: "error",
+          message: "TISEPSE/MailFlow n'a publié aucune release.",
+        }}
         onInstall={noop}
         onUninstall={noop}
       />,
@@ -496,7 +712,6 @@ describe("RepoLine", () => {
     expect(screen.getByText(/n'a publié aucune release/i)).toBeTruthy();
     expect(screen.queryByRole("button", { name: /réessayer/i })).toBeNull();
   });
-
 });
 
 describe("sinceLabel", () => {

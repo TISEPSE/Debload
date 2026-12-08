@@ -10,6 +10,7 @@ import {
 
 import { AddRepoDialog } from "../components/AddRepoDialog";
 import { ConfirmDialog } from "../components/ConfirmDialog";
+import { GithubResults } from "../components/GithubResults";
 import { LogPanel } from "../components/LogPanel";
 import { ProgressBar } from "../components/ProgressBar";
 import { RepoLine } from "../components/RepoLine";
@@ -20,12 +21,25 @@ import {
   listRepos,
   refreshRepo,
   removeRepo,
+  searchGithub,
   uninstallRepo,
 } from "../lib/api";
 import { jobFor, queuePosition } from "../lib/queue";
 import { useQueue } from "../lib/queueRunner";
 import { useReleases } from "../lib/useReleases";
-import type { Environment, LogLine, ProgressEvent, RepoRow } from "../lib/types";
+import type {
+  Environment,
+  LogLine,
+  ProgressEvent,
+  RepoHit,
+  RepoRow,
+} from "../lib/types";
+
+/**
+ * Pause de frappe avant d'interroger GitHub. Sa recherche n'accorde que dix
+ * appels par minute sans session `gh` : une requête par touche l'épuiserait.
+ */
+const GITHUB_SEARCH_DELAY_MS = 600;
 
 interface ReposViewProps {
   environment: Environment;
@@ -84,6 +98,48 @@ export function ReposView({ environment, refreshToken }: ReposViewProps) {
       ),
     );
   }, [rows, query]);
+
+  // GitHub n'est interrogé que lorsque le catalogue ne connaît rien sous ce
+  // nom : ce qu'on a déjà sous la main n'a pas à coûter un appel.
+  const needle = query.trim();
+  const wantsGithub = !loading && needle.length >= 2 && shown.length === 0;
+  /**
+   * La dernière réponse de GitHub, avec ce qu'elle cherchait : une réponse à
+   * une autre recherche que celle affichée ne vaut rien.
+   */
+  const [answer, setAnswer] = useState<{
+    query: string;
+    hits: RepoHit[] | null;
+    error: string | null;
+  } | null>(null);
+  const current = answer !== null && answer.query === needle ? answer : null;
+  /** Un résultat est en train d'être ajouté au catalogue. */
+  const [addingHit, setAddingHit] = useState(false);
+
+  useEffect(() => {
+    if (!wantsGithub) return;
+
+    // Une réponse qui arrive après qu'on a retapé autre chose ne compte plus.
+    let stale = false;
+    const timer = setTimeout(() => {
+      searchGithub(needle).then(
+        (hits) => {
+          if (!stale) setAnswer({ query: needle, hits, error: null });
+        },
+        (error: unknown) => {
+          if (!stale) {
+            setAnswer({ query: needle, hits: null, error: formatError(error) });
+          }
+        },
+      );
+    }, GITHUB_SEARCH_DELAY_MS);
+
+    return () => {
+      stale = true;
+      clearTimeout(timer);
+    };
+  }, [wantsGithub, needle]);
+
   const { releases, checking, refreshAll, refreshOne } = useReleases(
     slugs,
     environment.settings.autoRefreshMinutes,
@@ -195,26 +251,25 @@ export function ReposView({ environment, refreshToken }: ReposViewProps) {
   }, [addDraft, reload]);
 
   /**
-   * Ajoute le dépôt saisi et l'installe dans la foulée.
+   * Installe un dépôt qui vient d'être ajouté au catalogue.
    *
    * Ce que la release propose décide de la suite : un seul fichier part en
    * file comme sous un clic, plusieurs ouvrent leur choix sur la ligne. La file
    * ne saurait pas trancher à notre place, et « Réessayer » retomberait
    * indéfiniment sur la même question.
    */
-  const submitInstall = useCallback(
-    async () => {
-      const slug = await addDraft();
-      if (slug === null) return;
-
+  const installAdded = useCallback(
+    async (slug: string) => {
       const added = (await reload()).find((candidate) => candidate.slug === slug);
       if (!added) return;
 
       try {
         const release = await refreshRepo(slug, false);
 
-        // Déjà là, dans sa dernière version : la ligne le dit, rien à faire.
-        if (added.installed !== null && !release.updateAvailable) return;
+        // Déjà là, dans sa dernière version, posé par Debload ou non : la
+        // ligne le dit, rien à faire.
+        const present = added.installed ?? release.detected?.version ?? null;
+        if (present !== null && !release.updateAvailable) return;
 
         if (release.assets.length === 0) {
           setAddError(`Aucun fichier utilisable sur ce système dans ${release.tag}.`);
@@ -227,7 +282,38 @@ export function ReposView({ environment, refreshToken }: ReposViewProps) {
         setAddError(formatError(error));
       }
     },
-    [addDraft, reload, enqueue],
+    [reload, enqueue],
+  );
+
+  /** Ajoute le dépôt saisi et l'installe dans la foulée. */
+  const submitInstall = useCallback(async () => {
+    const slug = await addDraft();
+    if (slug !== null) await installAdded(slug);
+  }, [addDraft, installAdded]);
+
+  /**
+   * Ajoute un dépôt trouvé sur GitHub, et l'installe si on le demande.
+   *
+   * La recherche se resserre ensuite sur lui : sa carte prend la place des
+   * résultats, et c'est là que la suite se lit.
+   */
+  const takeHit = useCallback(
+    async (slug: string, install: boolean) => {
+      setChoosing(null);
+      setAddingHit(true);
+      try {
+        const added = await addRepo(slug);
+        setAddError(null);
+        setQuery(added);
+        if (install) await installAdded(added);
+        else await reload();
+      } catch (error) {
+        setAddError(formatError(error));
+      } finally {
+        setAddingHit(false);
+      }
+    },
+    [installAdded, reload],
   );
 
   const forget = useCallback(
@@ -277,7 +363,7 @@ export function ReposView({ environment, refreshToken }: ReposViewProps) {
             <input
               type="search"
               className="input repo-add__field"
-              placeholder="Chercher dans le catalogue…"
+              placeholder="Chercher dans le catalogue ou sur GitHub…"
               aria-label="Chercher un dépôt"
               value={query}
               onChange={(event) => setQuery(event.target.value)}
@@ -335,6 +421,15 @@ export function ReposView({ environment, refreshToken }: ReposViewProps) {
 
       {loading ? (
         <SkeletonRows label="Lecture du catalogue…" count={6} layout="cards" />
+      ) : shown.length === 0 && needle.length >= 2 ? (
+        <GithubResults
+          query={needle}
+          hits={current?.hits ?? null}
+          error={current?.error ?? null}
+          busy={addingHit}
+          onInstall={(slug) => void takeHit(slug, true)}
+          onAdd={(slug) => void takeHit(slug, false)}
+        />
       ) : rows.length === 0 ? (
         <p className="empty">
           Le catalogue est vide. Ajoute un dépôt GitHub pour commencer.

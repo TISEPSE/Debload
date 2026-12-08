@@ -9,13 +9,15 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 
 use crate::deb::DebInfo;
+use crate::elsewhere::{self, Elsewhere, Probe};
 use crate::error::DebloadError;
+use crate::feed;
 use crate::github::{
     self, fetch_latest_release, fetch_newest_release, parse_repo_ref, Asset, Release, RepoRef,
 };
 use crate::history::History;
 use crate::installer::{self, Placed};
-use crate::pkg::{is_newer, is_newer_plain, is_protected, query_installed};
+use crate::pkg::{is_newer, is_newer_plain, is_protected, query_installed, validate_package_name};
 use crate::release_cache;
 use crate::repos::{self, Catalog, CatalogEntry, InstallRecord, InstalledKind, UserRepos};
 use crate::runner::CommandRunner;
@@ -45,6 +47,14 @@ pub struct RepoRow {
     /// Vrai pour une entrée du catalogue livré : elle ne se retire pas de la
     /// liste, à la différence d'un dépôt ajouté à la main.
     pub bundled: bool,
+    /// Ce qui porte déjà ce nom sur la machine sans venir de Debload : un
+    /// paquet apt, un snap, une commande posée à la main. Rempli seulement
+    /// quand `installed` est vide.
+    pub elsewhere: Option<Elsewhere>,
+    /// D'où viennent les versions : `"github"` pour un dépôt, `"feed"` pour
+    /// le flux d'une source officielle. La carte n'offre pas de lien vers
+    /// GitHub quand il n'y a pas de dépôt.
+    pub source: &'static str,
 }
 
 /// Ce que GitHub ajoute à une ligne.
@@ -69,6 +79,63 @@ pub struct RepoRelease {
     /// Vrai si Debload sait installer lui-même l'un des fichiers retenus.
     /// Faux pour une archive qu'il ne saurait que déposer.
     pub installable: bool,
+    /// Le paquet de cette release, trouvé installé sans que Debload le sache :
+    /// posé par apt, ou par un `.deb` installé à la main.
+    pub detected: Option<Detected>,
+}
+
+/// Un paquet Debian reconnu à partir du nom du `.deb` qu'une release publie.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct Detected {
+    pub package: String,
+    pub version: String,
+}
+
+/// Le nom de paquet qu'annonce un fichier `.deb`, quand on peut le lire.
+///
+/// La convention Debian l'écrit `nom_version_arch.deb`. Beaucoup de projets
+/// préfèrent `Nom-version-plateforme.deb` : le nom s'arrête alors au premier
+/// morceau qui commence par un chiffre, ou par `v` suivi d'un chiffre. Rien
+/// n'oblige un projet à suivre l'une ou l'autre : ce n'est qu'une piste, que
+/// dpkg confirme ou non.
+pub fn package_from_deb(file: &str) -> Option<String> {
+    let stem = file.strip_suffix(".deb")?;
+
+    let name = match stem.split_once('_') {
+        Some((name, _)) => name.to_string(),
+        None => {
+            let is_version = |part: &&str| {
+                let part = part.strip_prefix(['v', 'V']).unwrap_or(part);
+                part.starts_with(|c: char| c.is_ascii_digit())
+            };
+            let parts: Vec<&str> = stem.split('-').collect();
+            let end = parts.iter().position(is_version)?;
+            parts[..end].join("-")
+        }
+    }
+    .to_lowercase();
+
+    validate_package_name(&name).ok()?;
+    Some(name)
+}
+
+/// Cherche, parmi les `.deb` d'une release, un paquet que dpkg dit installé.
+fn detect_package(runner: &dyn CommandRunner, assets: &[Asset]) -> Option<Detected> {
+    let mut seen: Vec<String> = Vec::new();
+    for asset in assets {
+        let Some(package) = package_from_deb(&asset.name) else {
+            continue;
+        };
+        if seen.contains(&package) {
+            continue;
+        }
+        let state = query_installed(runner, &package).ok();
+        if let Some(version) = state.filter(|s| s.installed).and_then(|s| s.version) {
+            return Some(Detected { package, version });
+        }
+        seen.push(package);
+    }
+    None
 }
 
 /// Ce que Debload a posé pour ce dépôt, dit dans les termes de l'installeur.
@@ -269,10 +336,42 @@ pub fn rows(
                 installed: found.version,
                 removable: found.removable,
                 bundled: !user.added.iter().any(|e| e.slug() == slug),
+                elsewhere: None,
+                source: if entry.feed.is_some() {
+                    "feed"
+                } else {
+                    "github"
+                },
                 slug,
             }
         })
         .collect()
+}
+
+/// Signale, sur chaque ligne que Debload ne voit pas installée, ce qui porte
+/// déjà son nom sur la machine.
+///
+/// Sans cela, un logiciel installé par apt ou par snap restait proposé à
+/// l'installation, et l'installer de nouveau en faisait deux copies.
+pub fn mark_elsewhere(rows: &mut [RepoRow], probe: &mut Probe) {
+    let names_of = |row: &RepoRow| {
+        let mut labels = vec![row.repo.as_str(), row.label.as_str()];
+        if let Some(package) = row.package.as_deref() {
+            labels.insert(0, package);
+        }
+        elsewhere::candidates(&labels)
+    };
+
+    let all: Vec<String> = rows
+        .iter()
+        .filter(|row| row.installed.is_none())
+        .flat_map(names_of)
+        .collect();
+    probe.preload(&all);
+
+    for row in rows.iter_mut().filter(|row| row.installed.is_none()) {
+        row.elsewhere = probe.find(&names_of(row));
+    }
 }
 
 /// Ce qu'il faut avoir sous la main pour juger une release : de quoi
@@ -319,7 +418,18 @@ fn describe(
         apps: local.apps,
         history: &no_history,
     };
-    let installed = lookup.version(slug, &borrowed);
+    let known = lookup.version(slug, &borrowed);
+
+    // Rien de connu pour ce dépôt : le paquet a peut-être été installé sans
+    // Debload, par apt ou un `.deb` récupéré à la main. Le nom du fichier de
+    // la release le dit souvent, et dpkg confirme. Sans cela, une application
+    // bien présente restait proposée à l'installation.
+    let detected = if known.is_none() && platform == Platform::Debian {
+        detect_package(runner, &assets)
+    } else {
+        None
+    };
+    let installed = known.or_else(|| detected.as_ref().map(|d| d.version.clone()));
 
     let update_available = match installed.as_deref() {
         Some(current) => brings_an_update(runner, platform, &release.version, current),
@@ -339,6 +449,7 @@ fn describe(
         checked_at,
         stale,
         installable: can_install,
+        detected,
     }
 }
 
@@ -381,15 +492,26 @@ pub fn refresh(
         }
     }
 
-    let token = settings
-        .use_gh_token
-        .then(|| github::cached_gh_token(runner))
-        .flatten();
+    // Une entrée du catalogue livré peut lire ses versions dans le flux de
+    // son éditeur plutôt que sur GitHub. Le jeton `gh` ne sert qu'à GitHub.
+    let feed = repos::effective(catalog, user)
+        .into_iter()
+        .find(|entry| entry.slug() == slug)
+        .and_then(|entry| entry.feed);
 
-    let fetched = if settings.include_prereleases {
-        fetch_newest_release(&repo, token.as_deref())
-    } else {
-        fetch_latest_release(&repo, token.as_deref())
+    let fetched = match feed {
+        Some(url) => feed::fetch_proton(&url, settings.include_prereleases),
+        None => {
+            let token = settings
+                .use_gh_token
+                .then(|| github::cached_gh_token(runner))
+                .flatten();
+            if settings.include_prereleases {
+                fetch_newest_release(&repo, token.as_deref())
+            } else {
+                fetch_latest_release(&repo, token.as_deref())
+            }
+        }
     };
 
     match fetched {
@@ -466,6 +588,7 @@ pub fn cache_file_name(slug: &str, asset_name: &str) -> String {
 #[allow(clippy::too_many_arguments)]
 pub fn prepare(
     runner: &dyn CommandRunner,
+    catalog: &Catalog,
     user: &mut UserRepos,
     user_path: &Path,
     cache_dir: &Path,
@@ -476,19 +599,11 @@ pub fn prepare(
     on_progress: &dyn Fn(f32, u64, u64),
 ) -> Result<DebInfo, DebloadError> {
     // La release vient forcément du réseau ici : installer d'après un cache
-    // vieux d'une heure reviendrait à poser une version périmée. Et nul besoin
+    // vieux d'une heure reviendrait à poser une version périmée. Le catalogue
+    // dit où la chercher : GitHub, ou le flux officiel de l'éditeur. Et nul besoin
     // de photographier le registre : seul compte le fichier à prendre, qui ne
     // dépend pas de ce qui est déjà installé.
-    let release = refresh(
-        runner,
-        &Catalog::default(),
-        user,
-        settings,
-        &[],
-        cache_path,
-        slug,
-        true,
-    )?;
+    let release = refresh(runner, catalog, user, settings, &[], cache_path, slug, true)?;
     let asset = choose_asset(&release.assets, asset_name)?;
 
     let destination = cache_dir.join(cache_file_name(slug, &asset.name));
@@ -516,6 +631,7 @@ pub fn prepare(
 #[allow(clippy::too_many_arguments)]
 pub fn fetch_asset(
     runner: &dyn CommandRunner,
+    catalog: &Catalog,
     user: &UserRepos,
     settings: &Settings,
     cache_path: &Path,
@@ -526,16 +642,7 @@ pub fn fetch_asset(
 ) -> Result<PathBuf, DebloadError> {
     // Aucune photographie du registre ici : seul compte le fichier à prendre,
     // et il ne dépend pas de ce qui est déjà installé.
-    let release = refresh(
-        runner,
-        &Catalog::default(),
-        user,
-        settings,
-        &[],
-        cache_path,
-        slug,
-        true,
-    )?;
+    let release = refresh(runner, catalog, user, settings, &[], cache_path, slug, true)?;
     let asset = choose_asset(&release.assets, asset_name)?;
 
     // Le nom vient du réseau : on le neutralise avant d'en faire un chemin,
@@ -559,6 +666,7 @@ pub fn add(user: &mut UserRepos, input: &str) -> Result<RepoRef, DebloadError> {
         label: None,
         description: None,
         homepage: None,
+        feed: None,
     });
     Ok(repo)
 }
@@ -573,6 +681,7 @@ mod tests {
             name: name.into(),
             url: format!("https://github.com/x/{name}"),
             size: 1,
+            sha512: None,
         }
     }
 
@@ -584,8 +693,60 @@ mod tests {
                 label: Some("MailFlow".into()),
                 description: Some("Tri Gmail".into()),
                 homepage: Some("https://mailflow.example".into()),
+                feed: None,
             }],
         }
+    }
+
+    fn proton_catalog(feed: &str) -> Catalog {
+        let mut catalog = catalog();
+        catalog.entries.push(CatalogEntry {
+            owner: "ProtonMail".into(),
+            repo: "proton-pass".into(),
+            label: Some("Proton Pass".into()),
+            description: None,
+            homepage: Some("https://proton.me/pass".into()),
+            feed: Some(feed.into()),
+        });
+        catalog
+    }
+
+    #[test]
+    fn a_row_says_whether_it_comes_from_github_or_an_official_feed() {
+        let rows = rows(
+            &FakeRunner::new(),
+            &proton_catalog("https://proton.me/download/PassDesktop/linux/x64/version.json"),
+            &UserRepos::default(),
+            Platform::Debian,
+            &[],
+            &History::new(),
+        );
+        assert_eq!(rows[0].source, "github");
+        assert_eq!(rows[1].slug, "ProtonMail/proton-pass");
+        assert_eq!(rows[1].source, "feed");
+    }
+
+    #[test]
+    fn an_official_entry_is_read_from_its_feed_not_from_github() {
+        // L'adresse est refusée avant tout appel : c'est bien le flux qui a
+        // été consulté, et non l'API de GitHub pour « ProtonMail/proton-pass ».
+        let fake = FakeRunner::new();
+        let dir = std::env::temp_dir().join(format!("debload-flux-{}", std::process::id()));
+        let outcome = refresh(
+            &fake,
+            &proton_catalog("https://evil.me/download/version.json"),
+            &UserRepos::default(),
+            &Settings::default(),
+            &[],
+            &dir.join("cache.json"),
+            "ProtonMail/proton-pass",
+            true,
+        );
+        assert!(
+            matches!(outcome, Err(DebloadError::UntrustedUrl(_))),
+            "{outcome:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -891,6 +1052,7 @@ mod tests {
                 label: Some("Heroic Games Launcher".into()),
                 description: None,
                 homepage: None,
+                feed: None,
             }],
         };
         let apps = vec![win_apps::InstalledApp {
@@ -928,6 +1090,141 @@ mod tests {
             described.update_available,
             "la ligne s'affichait installée sans jamais proposer sa mise à jour"
         );
+    }
+
+    #[test]
+    fn reads_the_package_name_in_the_deb_file_name() {
+        // La convention Debian : nom_version_arch.deb.
+        assert_eq!(
+            package_from_deb("code_1.104.2-1758134229_amd64.deb").as_deref(),
+            Some("code")
+        );
+        assert_eq!(
+            package_from_deb("mail-flow_0.1.9_amd64.deb").as_deref(),
+            Some("mail-flow")
+        );
+        // Ce que publient bien des projets : Nom-version-plateforme.deb.
+        assert_eq!(
+            package_from_deb("Heroic-2.22.4-linux-amd64.deb").as_deref(),
+            Some("heroic")
+        );
+        assert_eq!(
+            package_from_deb("LocalSend-1.17.0-linux-x86-64.deb").as_deref(),
+            Some("localsend")
+        );
+        assert_eq!(
+            package_from_deb("obsidian-v1.9.12-amd64.deb").as_deref(),
+            Some("obsidian")
+        );
+        // Un nom composé garde ses tirets jusqu'à la version.
+        assert_eq!(
+            package_from_deb("signal-desktop-7.70.0-amd64.deb").as_deref(),
+            Some("signal-desktop")
+        );
+
+        for nothing in [
+            "app.AppImage",
+            "setup.exe",
+            "_1.0_amd64.deb",
+            "1.0.deb",
+            "a.deb",
+        ] {
+            assert_eq!(
+                package_from_deb(nothing),
+                None,
+                "accepté à tort : {nothing}"
+            );
+        }
+    }
+
+    /// Ce qu'il faut pour décrire une release Heroic sur Debian.
+    fn heroic_on_debian(fake: &FakeRunner, latest: &str) -> RepoRelease {
+        let catalog = Catalog {
+            entries: vec![CatalogEntry {
+                owner: "Heroic-Games-Launcher".into(),
+                repo: "HeroicGamesLauncher".into(),
+                label: Some("Heroic Games Launcher".into()),
+                description: None,
+                homepage: None,
+                feed: None,
+            }],
+        };
+        fake.on(&["print-architecture"], CommandOutput::ok("amd64"));
+        let user = UserRepos::default();
+        let settings = Settings {
+            platform: Some(Platform::Debian),
+            ..Settings::default()
+        };
+        let local = Local {
+            runner: fake,
+            catalog: &catalog,
+            user: &user,
+            settings: &settings,
+            apps: &[],
+        };
+        let release = Release {
+            tag: format!("v{latest}"),
+            version: latest.into(),
+            published_at: None,
+            prerelease: false,
+            assets: vec![
+                asset(&format!("Heroic-{latest}-linux-amd64.deb")),
+                asset(&format!("Heroic-{latest}-linux-arm64.deb")),
+            ],
+        };
+        describe(
+            &local,
+            "Heroic-Games-Launcher/HeroicGamesLauncher",
+            &release,
+            0,
+            false,
+        )
+    }
+
+    #[test]
+    fn a_package_installed_without_debload_is_recognised_by_its_deb() {
+        let fake = FakeRunner::new();
+        fake.on(
+            &["dpkg-query", "heroic"],
+            CommandOutput::ok("installed|2.22.4|amd64"),
+        );
+
+        let described = heroic_on_debian(&fake, "2.22.4");
+        assert_eq!(
+            described.detected,
+            Some(Detected {
+                package: "heroic".into(),
+                version: "2.22.4".into(),
+            })
+        );
+        assert!(!described.update_available);
+    }
+
+    #[test]
+    fn a_package_installed_without_debload_is_offered_its_update() {
+        let fake = FakeRunner::new();
+        fake.on(
+            &["dpkg-query", "heroic"],
+            CommandOutput::ok("installed|2.22.4|amd64"),
+        );
+        fake.on(&["--compare-versions"], CommandOutput::ok(""));
+
+        let described = heroic_on_debian(&fake, "2.23.0");
+        assert_eq!(
+            described.detected.as_ref().map(|d| d.version.as_str()),
+            Some("2.22.4")
+        );
+        assert!(described.update_available);
+    }
+
+    #[test]
+    fn nothing_is_detected_when_dpkg_does_not_know_the_package() {
+        let fake = FakeRunner::new();
+        fake.on(&["dpkg-query"], CommandOutput::fail(1, "aucun paquet"));
+
+        let described = heroic_on_debian(&fake, "2.22.4");
+        assert_eq!(described.detected, None);
+        assert!(!described.update_available);
     }
 
     #[test]

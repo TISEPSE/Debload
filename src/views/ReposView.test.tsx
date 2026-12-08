@@ -1,4 +1,11 @@
-import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import { useState } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -12,6 +19,7 @@ const {
   installDeb,
   installFile,
   uninstallRepo,
+  searchGithub,
   listen,
 } = vi.hoisted(() => ({
   listRepos: vi.fn(),
@@ -23,11 +31,13 @@ const {
   installDeb: vi.fn(),
   installFile: vi.fn(),
   uninstallRepo: vi.fn(),
+  searchGithub: vi.fn(),
   listen: vi.fn(),
 }));
 
 vi.mock("../lib/api", async () => {
-  const actual = await vi.importActual<typeof import("../lib/api")>("../lib/api");
+  const actual =
+    await vi.importActual<typeof import("../lib/api")>("../lib/api");
   return {
     ...actual,
     listRepos: () => listRepos(),
@@ -39,6 +49,7 @@ vi.mock("../lib/api", async () => {
     installDeb: (p: string) => installDeb(p),
     installFile: (p: string, slug: string) => installFile(p, slug),
     uninstallRepo: (s: string, purge: boolean) => uninstallRepo(s, purge),
+    searchGithub: (q: string) => searchGithub(q),
   };
 });
 vi.mock("@tauri-apps/api/event", () => ({ listen }));
@@ -59,7 +70,9 @@ function Harness({
   showRepos?: boolean;
 }) {
   const [token, setToken] = useState(0);
-  const queue = useQueueRunner(environment.canInstall, () => setToken((n) => n + 1));
+  const queue = useQueueRunner(environment.canInstall, () =>
+    setToken((n) => n + 1),
+  );
   return (
     <QueueProvider value={queue}>
       {showRepos ? (
@@ -106,6 +119,7 @@ const row = {
   installed: "0.1.8",
   removable: true,
   bundled: true,
+  elsewhere: null,
 };
 
 /** La meme ligne, mais rien d'installe : c'est la qu'on installe. */
@@ -117,7 +131,9 @@ const rel = {
   version: "0.1.9",
   publishedAt: null,
   prerelease: false,
-  assets: [{ name: "MailFlow_0.1.9_amd64.deb", url: "https://github.com/x", size: 1 }],
+  assets: [
+    { name: "MailFlow_0.1.9_amd64.deb", url: "https://github.com/x", size: 1 },
+  ],
   updateAvailable: true,
   checkedAt: Math.floor(Date.now() / 1000),
   stale: false,
@@ -142,13 +158,16 @@ describe("ReposView", () => {
     listen.mockResolvedValue(() => {});
     listRepos.mockResolvedValue([row]);
     refreshRepo.mockResolvedValue(rel);
+    searchGithub.mockResolvedValue([]);
   });
 
   it("affiche le catalogue livré puis complète chaque ligne", async () => {
     render(<Harness environment={debian} />);
 
     await waitFor(() => expect(screen.getByText("MailFlow")).toBeTruthy());
-    await waitFor(() => expect(screen.getByText(/v0\.1\.9 disponible/)).toBeTruthy());
+    await waitFor(() =>
+      expect(screen.getByText(/v0\.1\.9 disponible/)).toBeTruthy(),
+    );
     // Le premier passage se contente du cache du backend.
     expect(refreshRepo).toHaveBeenCalledWith("TISEPSE/MailFlow", false);
   });
@@ -185,7 +204,10 @@ describe("ReposView", () => {
   });
 
   it("laisse les autres lignes vivre quand un dépôt échoue", async () => {
-    listRepos.mockResolvedValue([row, { ...row, slug: "TISEPSE/Nexus", label: "Nexus" }]);
+    listRepos.mockResolvedValue([
+      row,
+      { ...row, slug: "TISEPSE/Nexus", label: "Nexus" },
+    ]);
     refreshRepo.mockImplementation((slug: string) =>
       slug === "TISEPSE/Nexus"
         ? Promise.reject({ code: "no_release", detail: "TISEPSE/Nexus" })
@@ -194,7 +216,9 @@ describe("ReposView", () => {
 
     render(<Harness environment={debian} />);
 
-    await waitFor(() => expect(screen.getByText(/v0\.1\.9 disponible/)).toBeTruthy());
+    await waitFor(() =>
+      expect(screen.getByText(/v0\.1\.9 disponible/)).toBeTruthy(),
+    );
     expect(screen.getByText(/n'a publié aucune release/i)).toBeTruthy();
   });
 
@@ -226,24 +250,36 @@ describe("ReposView", () => {
 
   it("installe d'un seul clic, sans rien demander de plus", async () => {
     prepareFromRepo.mockResolvedValue(info);
-    installDeb.mockResolvedValue({ package: "mail-flow", version: "0.1.9", launchable: true });
+    installDeb.mockResolvedValue({
+      package: "mail-flow",
+      version: "0.1.9",
+      launchable: true,
+    });
 
     render(<Harness environment={debian} />);
-    fireEvent.click(await screen.findByRole("button", { name: /mettre à jour/i }));
+    fireEvent.click(
+      await screen.findByRole("button", { name: /mettre à jour/i }),
+    );
 
     await waitFor(() =>
-      expect(installDeb).toHaveBeenCalledWith("/cache/MailFlow_0.1.9_amd64.deb"),
+      expect(installDeb).toHaveBeenCalledWith(
+        "/cache/MailFlow_0.1.9_amd64.deb",
+      ),
     );
     // Aucune carte de confirmation ne s'est interposée.
     expect(screen.queryByText(/déjà installée/i)).toBeNull();
   });
 
   it("installe aussi là où apt n'existe pas, par l'installeur du système", async () => {
-    downloadFromRepo.mockResolvedValue("C:\Users\b\Downloads\MailFlow-setup.exe");
+    downloadFromRepo.mockResolvedValue(
+      "C:\Users\b\Downloads\MailFlow-setup.exe",
+    );
     installFile.mockResolvedValue(undefined);
 
     render(<Harness environment={windows} />);
-    fireEvent.click(await screen.findByRole("button", { name: /mettre à jour/i }));
+    fireEvent.click(
+      await screen.findByRole("button", { name: /mettre à jour/i }),
+    );
 
     await waitFor(() =>
       expect(installFile).toHaveBeenCalledWith(
@@ -258,15 +294,28 @@ describe("ReposView", () => {
 
   it("dit où le fichier est resté quand rien ne sait l'installer", async () => {
     listRepos.mockResolvedValue([fresh]);
-    refreshRepo.mockResolvedValue({ ...rel, installable: false, updateAvailable: false });
-    downloadFromRepo.mockResolvedValue("/home/b/Téléchargements/MailFlow.tar.gz");
-    installFile.mockRejectedValue({ code: "not_installable", detail: "MailFlow.tar.gz" });
+    refreshRepo.mockResolvedValue({
+      ...rel,
+      installable: false,
+      updateAvailable: false,
+    });
+    downloadFromRepo.mockResolvedValue(
+      "/home/b/Téléchargements/MailFlow.tar.gz",
+    );
+    installFile.mockRejectedValue({
+      code: "not_installable",
+      detail: "MailFlow.tar.gz",
+    });
 
     render(<Harness environment={windows} />);
-    fireEvent.click(await screen.findByRole("button", { name: /télécharger/i }));
+    fireEvent.click(
+      await screen.findByRole("button", { name: /télécharger/i }),
+    );
 
     await waitFor(() =>
-      expect(screen.getByText("/home/b/Téléchargements/MailFlow.tar.gz")).toBeTruthy(),
+      expect(
+        screen.getByText("/home/b/Téléchargements/MailFlow.tar.gz"),
+      ).toBeTruthy(),
     );
     expect(installDeb).not.toHaveBeenCalled();
   });
@@ -281,7 +330,9 @@ describe("ReposView", () => {
     });
 
     render(<Harness environment={debian} />);
-    fireEvent.click(await screen.findByRole("button", { name: /désinstaller/i }));
+    fireEvent.click(
+      await screen.findByRole("button", { name: /désinstaller/i }),
+    );
 
     // Rien ne part sans confirmation.
     expect(uninstallRepo).not.toHaveBeenCalled();
@@ -291,7 +342,9 @@ describe("ReposView", () => {
 
     // L'interface ne connaît que le dépôt : c'est le backend qui retrouve ce
     // qu'il a posé sur ce système-là.
-    await waitFor(() => expect(uninstallRepo).toHaveBeenCalledWith("TISEPSE/MailFlow", false));
+    await waitFor(() =>
+      expect(uninstallRepo).toHaveBeenCalledWith("TISEPSE/MailFlow", false),
+    );
 
     // Le catalogue est relu, et la ligne revérifiée sans repasser par GitHub :
     // sans cela elle continuerait d'annoncer la version qu'elle n'a plus.
@@ -303,10 +356,14 @@ describe("ReposView", () => {
     refreshRepo.mockResolvedValue({ ...rel, updateAvailable: false });
 
     render(<Harness environment={debian} />);
-    fireEvent.click(await screen.findByRole("button", { name: /désinstaller/i }));
+    fireEvent.click(
+      await screen.findByRole("button", { name: /désinstaller/i }),
+    );
     fireEvent.click(screen.getByRole("button", { name: /annuler/i }));
 
-    await waitFor(() => expect(screen.queryByText(/désinstaller mailflow \?/i)).toBeNull());
+    await waitFor(() =>
+      expect(screen.queryByText(/désinstaller mailflow \?/i)).toBeNull(),
+    );
     expect(uninstallRepo).not.toHaveBeenCalled();
   });
 
@@ -318,16 +375,23 @@ describe("ReposView", () => {
     });
 
     render(<Harness environment={debian} />);
-    fireEvent.click(await screen.findByRole("button", { name: /désinstaller/i }));
+    fireEvent.click(
+      await screen.findByRole("button", { name: /désinstaller/i }),
+    );
     fireEvent.click(screen.getByRole("button", { name: /confirmer/i }));
 
-    await waitFor(() => expect(screen.getByText(/paquet système essentiel/i)).toBeTruthy());
+    await waitFor(() =>
+      expect(screen.getByText(/paquet système essentiel/i)).toBeTruthy(),
+    );
     // Le catalogue reste là : un échec ne fait pas disparaître le reste.
     expect(screen.getByText("MailFlow")).toBeTruthy();
   });
 
   it("signale une référence de dépôt invalide sans vider le champ", async () => {
-    addRepo.mockRejectedValue({ code: "invalid_repo", detail: "n'importe quoi" });
+    addRepo.mockRejectedValue({
+      code: "invalid_repo",
+      detail: "n'importe quoi",
+    });
 
     render(<Harness environment={debian} />);
     await screen.findByText("MailFlow");
@@ -337,7 +401,9 @@ describe("ReposView", () => {
     fireEvent.change(field, { target: { value: "n'importe quoi" } });
     fireEvent.click(screen.getByRole("button", { name: /^ajouter$/i }));
 
-    await waitFor(() => expect(screen.getByText(/dépôt github non reconnu/i)).toBeTruthy());
+    await waitFor(() =>
+      expect(screen.getByText(/dépôt github non reconnu/i)).toBeTruthy(),
+    );
     expect((field as HTMLInputElement).value).toBe("n'importe quoi");
   });
 
@@ -353,7 +419,9 @@ describe("ReposView", () => {
     });
     fireEvent.click(screen.getByRole("button", { name: /^ajouter$/i }));
 
-    await waitFor(() => expect(addRepo).toHaveBeenCalledWith("microsoft/vscode"));
+    await waitFor(() =>
+      expect(addRepo).toHaveBeenCalledWith("microsoft/vscode"),
+    );
     await waitFor(() => expect(listRepos).toHaveBeenCalledTimes(2));
   });
 
@@ -373,18 +441,168 @@ describe("ReposView", () => {
   });
 
   it("filtre le catalogue selon la recherche", async () => {
-    listRepos.mockResolvedValue([row, { ...row, slug: "TISEPSE/Nexus", label: "Nexus" }]);
+    listRepos.mockResolvedValue([
+      row,
+      { ...row, slug: "TISEPSE/Nexus", label: "Nexus" },
+    ]);
 
     render(<Harness environment={debian} />);
     await screen.findByText("Nexus");
 
-    const search = screen.getByRole("searchbox", { name: /chercher un dépôt/i });
+    const search = screen.getByRole("searchbox", {
+      name: /chercher un dépôt/i,
+    });
     fireEvent.change(search, { target: { value: "nex" } });
     expect(screen.queryByText("MailFlow")).toBeNull();
     expect(screen.getByText("Nexus")).toBeTruthy();
 
     fireEvent.change(search, { target: { value: "introuvable" } });
+    expect(screen.getByText(/rien dans le catalogue/i)).toBeTruthy();
+
+    // Une seule lettre ne part pas sur GitHub : le catalogue seul répond.
+    fireEvent.change(search, { target: { value: "z" } });
     expect(screen.getByText(/aucun dépôt ne correspond/i)).toBeTruthy();
+  });
+
+  describe("chercher sur GitHub", () => {
+    const proton = {
+      ...fresh,
+      slug: "ProtonMail/WebClients",
+      owner: "ProtonMail",
+      repo: "WebClients",
+      label: "WebClients",
+      description: null,
+      bundled: false,
+    };
+    const hit = {
+      slug: "ProtonMail/WebClients",
+      description: "Monorepo hosting the proton web clients",
+      stars: 4321,
+    };
+
+    /** Tape dans la barre de recherche, une fois le catalogue affiché. */
+    async function search(text: string) {
+      await screen.findByRole("searchbox", { name: /chercher un dépôt/i });
+      await waitFor(() => expect(listRepos).toHaveBeenCalled());
+      fireEvent.change(
+        screen.getByRole("searchbox", { name: /chercher un dépôt/i }),
+        { target: { value: text } },
+      );
+    }
+
+    it("n'interroge pas GitHub quand le catalogue répond", async () => {
+      render(<Harness environment={debian} />);
+      await search("mail");
+
+      await new Promise((resolve) => setTimeout(resolve, 800));
+      expect(searchGithub).not.toHaveBeenCalled();
+    });
+
+    it("cherche sur GitHub quand rien du catalogue ne correspond", async () => {
+      searchGithub.mockResolvedValue([hit]);
+
+      render(<Harness environment={debian} />);
+      await search("proton");
+
+      const results = await screen.findByRole(
+        "region",
+        { name: /sur github/i },
+        { timeout: 2000 },
+      );
+      expect(
+        await within(results).findByText("ProtonMail/WebClients"),
+      ).toBeTruthy();
+      expect(
+        within(results).getByText("Monorepo hosting the proton web clients"),
+      ).toBeTruthy();
+      expect(searchGithub).toHaveBeenCalledTimes(1);
+      expect(searchGithub).toHaveBeenCalledWith("proton");
+    });
+
+    it("attend une pause avant d'interroger GitHub", async () => {
+      render(<Harness environment={debian} />);
+      await search("pro");
+      await search("prot");
+      await search("proton");
+
+      await waitFor(() => expect(searchGithub).toHaveBeenCalled(), {
+        timeout: 2000,
+      });
+      expect(searchGithub).toHaveBeenCalledTimes(1);
+      expect(searchGithub).toHaveBeenCalledWith("proton");
+    });
+
+    it("dit quand GitHub refuse la recherche", async () => {
+      searchGithub.mockRejectedValue({ code: "github_rate_limited" });
+
+      render(<Harness environment={debian} />);
+      await search("proton");
+
+      const results = await screen.findByRole(
+        "region",
+        { name: /sur github/i },
+        { timeout: 2000 },
+      );
+      expect(await within(results).findByText(/limite/i)).toBeTruthy();
+    });
+
+    it("ajoute un résultat au catalogue sans l'installer", async () => {
+      searchGithub.mockResolvedValue([hit]);
+      listRepos.mockResolvedValueOnce([row]).mockResolvedValue([row, proton]);
+      addRepo.mockResolvedValue("ProtonMail/WebClients");
+
+      render(<Harness environment={debian} />);
+      await search("proton");
+      fireEvent.click(
+        await screen.findByRole(
+          "button",
+          { name: /ajouter ProtonMail\/WebClients/i },
+          { timeout: 2000 },
+        ),
+      );
+
+      await waitFor(() =>
+        expect(addRepo).toHaveBeenCalledWith("ProtonMail/WebClients"),
+      );
+      // La recherche se resserre sur le dépôt ajouté : sa carte est là.
+      expect(await screen.findByText("WebClients")).toBeTruthy();
+      expect(prepareFromRepo).not.toHaveBeenCalled();
+    });
+
+    it("installe un résultat dans la foulée", async () => {
+      searchGithub.mockResolvedValue([hit]);
+      listRepos.mockResolvedValueOnce([row]).mockResolvedValue([row, proton]);
+      addRepo.mockResolvedValue("ProtonMail/WebClients");
+      refreshRepo.mockImplementation(async (slug: string) =>
+        slug === "ProtonMail/WebClients"
+          ? { ...rel, slug, updateAvailable: false }
+          : rel,
+      );
+      prepareFromRepo.mockResolvedValue(info);
+      installDeb.mockResolvedValue({
+        package: "proton",
+        version: "1.0.0",
+        launchable: true,
+      });
+
+      render(<Harness environment={debian} />);
+      await search("proton");
+      fireEvent.click(
+        await screen.findByRole(
+          "button",
+          { name: /installer ProtonMail\/WebClients/i },
+          { timeout: 2000 },
+        ),
+      );
+
+      await waitFor(() =>
+        expect(prepareFromRepo).toHaveBeenCalledWith(
+          "ProtonMail/WebClients",
+          null,
+        ),
+      );
+      expect(addRepo).toHaveBeenCalledWith("ProtonMail/WebClients");
+    });
   });
 
   describe("installer en collant une URL", () => {
@@ -406,12 +624,16 @@ describe("ReposView", () => {
     /** Colle l'URL et appuie sur le bouton « Installer » du formulaire. */
     async function pasteAndInstall(input: string) {
       await screen.findByText("MailFlow");
-      fireEvent.click(screen.getByRole("button", { name: /ajouter un dépôt/i }));
+      fireEvent.click(
+        screen.getByRole("button", { name: /ajouter un dépôt/i }),
+      );
       fireEvent.change(screen.getByLabelText(/ajouter un dépôt github/i), {
         target: { value: input },
       });
       const dialog = screen.getByRole("dialog", { name: /ajouter un dépôt/i });
-      fireEvent.click(within(dialog).getByRole("button", { name: /^installer$/i }));
+      fireEvent.click(
+        within(dialog).getByRole("button", { name: /^installer$/i }),
+      );
     }
 
     it("ajoute le dépôt et l'installe dans la foulée", async () => {
@@ -422,14 +644,25 @@ describe("ReposView", () => {
           ? { ...rel, slug, tag: "1.104.2", updateAvailable: false }
           : rel,
       );
-      prepareFromRepo.mockResolvedValue({ ...info, sourcePath: "/cache/code.deb" });
-      installDeb.mockResolvedValue({ package: "code", version: "1.104.2", launchable: true });
+      prepareFromRepo.mockResolvedValue({
+        ...info,
+        sourcePath: "/cache/code.deb",
+      });
+      installDeb.mockResolvedValue({
+        package: "code",
+        version: "1.104.2",
+        launchable: true,
+      });
 
       render(<Harness environment={debian} />);
       await pasteAndInstall("https://github.com/microsoft/vscode");
 
-      await waitFor(() => expect(installDeb).toHaveBeenCalledWith("/cache/code.deb"));
-      expect(addRepo).toHaveBeenCalledWith("https://github.com/microsoft/vscode");
+      await waitFor(() =>
+        expect(installDeb).toHaveBeenCalledWith("/cache/code.deb"),
+      );
+      expect(addRepo).toHaveBeenCalledWith(
+        "https://github.com/microsoft/vscode",
+      );
       // Un seul fichier convient : personne n'a eu à le désigner.
       expect(prepareFromRepo).toHaveBeenCalledWith("microsoft/vscode", null);
     });
@@ -444,8 +677,16 @@ describe("ReposView", () => {
               slug,
               updateAvailable: false,
               assets: [
-                { name: "code_amd64.deb", url: "https://github.com/a", size: 1 },
-                { name: "code_arm64.deb", url: "https://github.com/b", size: 1 },
+                {
+                  name: "code_amd64.deb",
+                  url: "https://github.com/a",
+                  size: 1,
+                },
+                {
+                  name: "code_arm64.deb",
+                  url: "https://github.com/b",
+                  size: 1,
+                },
               ],
             }
           : rel,
@@ -455,7 +696,9 @@ describe("ReposView", () => {
       await pasteAndInstall("microsoft/vscode");
 
       // Les fichiers s'offrent sans un clic de plus sur « Choisir… ».
-      expect(await screen.findByRole("button", { name: "code_arm64.deb" })).toBeTruthy();
+      expect(
+        await screen.findByRole("button", { name: "code_arm64.deb" }),
+      ).toBeTruthy();
       expect(prepareFromRepo).not.toHaveBeenCalled();
     });
 
@@ -489,7 +732,9 @@ describe("ReposView", () => {
       await pasteAndInstall("TISEPSE/MailFlow");
 
       await waitFor(() => expect(listRepos).toHaveBeenCalledTimes(2));
-      await waitFor(() => expect(screen.getByText(/à jour \(0\.1\.8\)/i)).toBeTruthy());
+      await waitFor(() =>
+        expect(screen.getByText(/à jour \(0\.1\.8\)/i)).toBeTruthy(),
+      );
       expect(prepareFromRepo).not.toHaveBeenCalled();
     });
   });
@@ -498,7 +743,9 @@ describe("ReposView", () => {
     render(<Harness environment={debian} />);
     await screen.findByText("MailFlow");
 
-    fireEvent.click(screen.getByRole("button", { name: /vérifier maintenant/i }));
+    fireEvent.click(
+      screen.getByRole("button", { name: /vérifier maintenant/i }),
+    );
 
     await waitFor(() =>
       expect(refreshRepo).toHaveBeenCalledWith("TISEPSE/MailFlow", true),
@@ -512,10 +759,16 @@ describe("ReposView", () => {
       () => new Promise((resolve) => (finish = resolve)),
     );
 
-    installDeb.mockResolvedValue({ package: "mail-flow", version: "0.1.9", launchable: true });
+    installDeb.mockResolvedValue({
+      package: "mail-flow",
+      version: "0.1.9",
+      launchable: true,
+    });
 
     const { rerender } = render(<Harness environment={debian} />);
-    fireEvent.click(await screen.findByRole("button", { name: /mettre à jour/i }));
+    fireEvent.click(
+      await screen.findByRole("button", { name: /mettre à jour/i }),
+    );
     await waitFor(() => expect(screen.getByRole("progressbar")).toBeTruthy());
 
     // Passage sur un autre onglet, puis retour.
@@ -536,16 +789,23 @@ describe("ReposView", () => {
     prepareFromRepo.mockImplementation(() => new Promise(() => {}));
 
     render(<Harness environment={debian} />);
-    fireEvent.click(await screen.findByRole("button", { name: /mettre à jour/i }));
+    fireEvent.click(
+      await screen.findByRole("button", { name: /mettre à jour/i }),
+    );
 
     await waitFor(() => expect(screen.getByRole("progressbar")).toBeTruthy());
     // Le catalogue reste là : une opération ne fait pas disparaître le reste.
     expect(screen.getByText("MailFlow")).toBeTruthy();
-    expect(screen.getByRole("button", { name: /ajouter un dépôt/i })).toBeTruthy();
+    expect(
+      screen.getByRole("button", { name: /ajouter un dépôt/i }),
+    ).toBeTruthy();
   });
 
   it("empile un second dépôt pendant que le premier s'installe", async () => {
-    listRepos.mockResolvedValue([row, { ...row, slug: "TISEPSE/Nexus", label: "Nexus" }]);
+    listRepos.mockResolvedValue([
+      row,
+      { ...row, slug: "TISEPSE/Nexus", label: "Nexus" },
+    ]);
     prepareFromRepo.mockResolvedValue(info);
 
     let finishFirst: () => void = () => {};
@@ -556,7 +816,9 @@ describe("ReposView", () => {
       .mockResolvedValue({});
 
     render(<Harness environment={debian} />);
-    const actions = await screen.findAllByRole("button", { name: /mettre à jour/i });
+    const actions = await screen.findAllByRole("button", {
+      name: /mettre à jour/i,
+    });
     fireEvent.click(actions[0]);
     fireEvent.click(actions[1]);
 
@@ -569,7 +831,10 @@ describe("ReposView", () => {
   });
 
   it("laisse la file avancer quand une ligne échoue", async () => {
-    listRepos.mockResolvedValue([row, { ...row, slug: "TISEPSE/Nexus", label: "Nexus" }]);
+    listRepos.mockResolvedValue([
+      row,
+      { ...row, slug: "TISEPSE/Nexus", label: "Nexus" },
+    ]);
     prepareFromRepo.mockImplementation((slug: string) =>
       slug === "TISEPSE/Nexus"
         ? Promise.resolve(info)
@@ -578,7 +843,9 @@ describe("ReposView", () => {
     installDeb.mockResolvedValue({});
 
     render(<Harness environment={debian} />);
-    const actions = await screen.findAllByRole("button", { name: /mettre à jour/i });
+    const actions = await screen.findAllByRole("button", {
+      name: /mettre à jour/i,
+    });
     fireEvent.click(actions[0]);
     fireEvent.click(actions[1]);
 
@@ -589,20 +856,29 @@ describe("ReposView", () => {
   });
 
   it("sort de la file une ligne qui n'a pas encore commencé", async () => {
-    listRepos.mockResolvedValue([row, { ...row, slug: "TISEPSE/Nexus", label: "Nexus" }]);
+    listRepos.mockResolvedValue([
+      row,
+      { ...row, slug: "TISEPSE/Nexus", label: "Nexus" },
+    ]);
     prepareFromRepo.mockImplementation(() => new Promise(() => {}));
 
     render(<Harness environment={debian} />);
-    const actions = await screen.findAllByRole("button", { name: /mettre à jour/i });
+    const actions = await screen.findAllByRole("button", {
+      name: /mettre à jour/i,
+    });
     fireEvent.click(actions[0]);
     fireEvent.click(actions[1]);
 
     // Le premier télécharge, le second attend et peut encore renoncer.
-    const leave = await screen.findByRole("button", { name: /retirer de la file/i });
+    const leave = await screen.findByRole("button", {
+      name: /retirer de la file/i,
+    });
     fireEvent.click(leave);
 
     await waitFor(() =>
-      expect(screen.queryByRole("button", { name: /retirer de la file/i })).toBeNull(),
+      expect(
+        screen.queryByRole("button", { name: /retirer de la file/i }),
+      ).toBeNull(),
     );
     expect(prepareFromRepo).toHaveBeenCalledTimes(1);
   });
@@ -612,8 +888,12 @@ describe("ReposView", () => {
     render(<Harness environment={debian} />);
 
     // Rien à attendre pour coller une URL : seule la liste patiente.
-    expect(screen.getByRole("button", { name: /ajouter un dépôt/i })).toBeTruthy();
-    expect(screen.getByRole("button", { name: /vérifier maintenant/i })).toBeTruthy();
+    expect(
+      screen.getByRole("button", { name: /ajouter un dépôt/i }),
+    ).toBeTruthy();
+    expect(
+      screen.getByRole("button", { name: /vérifier maintenant/i }),
+    ).toBeTruthy();
   });
 
   it("dessine des lignes fantômes quand le catalogue se fait attendre", async () => {
@@ -631,7 +911,9 @@ describe("ReposView", () => {
         await vi.advanceTimersByTimeAsync(300);
       });
       expect(container.querySelector(".skeleton__row")).not.toBeNull();
-      expect(screen.getByRole("status").textContent).toMatch(/lecture du catalogue/i);
+      expect(screen.getByRole("status").textContent).toMatch(
+        /lecture du catalogue/i,
+      );
     } finally {
       vi.useRealTimers();
     }
@@ -640,6 +922,8 @@ describe("ReposView", () => {
   it("invite à ajouter un dépôt quand le catalogue est vide", async () => {
     listRepos.mockResolvedValue([]);
     render(<Harness environment={debian} />);
-    await waitFor(() => expect(screen.getByText(/catalogue est vide/i)).toBeTruthy());
+    await waitFor(() =>
+      expect(screen.getByText(/catalogue est vide/i)).toBeTruthy(),
+    );
   });
 });
